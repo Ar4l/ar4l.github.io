@@ -1,6 +1,6 @@
 import type { Controller } from '../../app/controller';
 import { cellName } from '../../game/board';
-import { shotsAllowed, type BoardView, type Match } from '../../game/engine';
+import { shotsAllowed, sunkCount, type BoardView, type Match } from '../../game/engine';
 import { ENERGY_CAP, HOLD_CAP, ITEMS, clampLine, clampSonar, footprint, itemParamsValid } from '../../game/items';
 import { rulesLine } from '../../game/rules';
 import type { Attack, Fleet, Geo, ItemId } from '../../game/types';
@@ -92,6 +92,37 @@ const fleetList = (g: Geo, title: string, b: BoardView, mine?: Fleet) => {
   );
 };
 
+/**
+ * 3 or 4 players: one tab per opponent, to pick whose board to look at and attack.
+ * Each shows the ships they have left; ▸ marks whose turn it is. `live`: a battle, where a player who is out can't be picked.
+ */
+export function tabs(ctrl: Controller, live = true, onPick?: () => void) {
+  const el = h('div', { cls: 'seg who', role: 'radiogroup', 'aria-label': 'Opponents' });
+  let key = '';
+  const update = (m: Match) => {
+    const left = m.boards.map((b) => m.geo.fleet.length - sunkCount(b));
+    const k = [m.aim, m.turn, m.out, !!m.pending, left].join();
+    if (k === key) return;
+    key = k;
+    const had = el.contains(document.activeElement);
+    el.replaceChildren(
+      ...m.out.map((o, i) =>
+        // Not me, and nobody who left.
+        i === m.me || o > 1
+          ? ''
+          : h(
+              'label',
+              null,
+              h('input', { type: 'radio', name: 'who', checked: i === m.aim, disabled: live && (!!o || !!m.pending), onchange: () => (onPick?.(), ctrl.aimAt(i)) }),
+              h('span', null, `${live && i === m.turn ? '▸ ' : ''}${ctrl.who(i)} · ${o ? 'out' : left[i]}`),
+            ),
+      ),
+    );
+    if (had) el.querySelector<HTMLElement>(':checked')?.focus();
+  };
+  return { el, update };
+}
+
 const pips = (n: number, of: number, cls: string, spend = 0) =>
   h('span', { cls: 'pips ' + cls, 'aria-hidden': 'true' }, Array.from({ length: of }, (_, k) => h('i', { cls: k < n - spend ? 'on' : k < n ? 'on spend' : '' })));
 
@@ -117,6 +148,8 @@ export function battle(ctrl: Controller): Screen {
   const m = () => ctrl.match!;
   const g = m().geo;
   const n = g.n;
+  /** 3 or 4 players: tabs pick the target, and nothing is queued on other players' turns. */
+  const many = m().n > 2;
   const pick = (i: ItemId | null) => {
     item = i;
     dir = 0;
@@ -152,7 +185,7 @@ export function battle(ctrl: Controller): Screen {
 
   const activate = (cell: number, touch: boolean) => {
     const mm = m();
-    const later = mm.phase === 'theirTurn';
+    const later = mm.phase === 'theirTurn' && !many;
     if (later && item === null) {
       if (g.islands.has(cell) || mm.target.shot.has(cell)) return;
       const had = ctrl.queue.includes(cell);
@@ -210,6 +243,7 @@ export function battle(ctrl: Controller): Screen {
     render();
   });
   const own = board('Your fleet', true, n);
+  const who = tabs(ctrl, true, () => pick(null));
 
   const stripText = h('span', 'strip-main');
   const stripSub = h('span', 'strip-sub');
@@ -227,7 +261,7 @@ export function battle(ctrl: Controller): Screen {
     'section',
     'screen battle',
     h('div', 'a-strip', strip),
-    h('div', 'a-target', cap('Their waters'), target.el),
+    h('div', 'a-target', many ? who.el : cap('Their waters'), target.el),
     items,
     h('div', 'a-own', cap('Your fleet'), own.el),
     side,
@@ -266,7 +300,7 @@ export function battle(ctrl: Controller): Screen {
     return h(
       'div',
       'tally',
-      h('p', 'mono small', h('span', null, 'Them'), afloat(mm.target)),
+      h('p', 'mono small', h('span', null, many ? ctrl.who(mm.aim) : 'Them'), afloat(mm.target)),
       h('p', 'mono small', h('span', null, 'You'), afloat(mm.own)),
     );
   };
@@ -275,17 +309,20 @@ export function battle(ctrl: Controller): Screen {
   function renderActions(mm: Match): void {
     const my = mm.phase === 'myTurn';
     const { turns, items: hasItems } = mm.config;
-    const shots = shotsAllowed(mm, 'me');
-    const e = mm.energy.me;
-    const tip = mm.phase === 'theirTurn' && theirTurns <= 2 && h('p', 'small', TIP);
+    const shots = shotsAllowed(mm);
+    const e = mm.energy[mm.me]!;
+    // On their turn (two players) shots and items can be queued.
+    const later = mm.phase === 'theirTurn' && !many;
+    const tip = later && theirTurns <= 2 && h('p', 'small', TIP);
     // Simultaneous: whether their salvo is in yet.
-    const ready = turns > 1 && h('p', { cls: 'small muted', id: 'them-ready' }, mm.round.them ? "They're ready." : "They're still picking.");
-    const inv = mm.inv.me;
-    const key = [mm.phase, !!tip, item, dir, armed, tapped, aim, e, ctrl.sel.length, shots, mm.target.sunk.join(), mm.own.sunk.join(), !!mm.round.them, inv.join(), ctrl.qItem?.k].join();
+    const theirs = mm.round[1 - mm.me];
+    const ready = turns > 1 && h('p', { cls: 'small muted', id: 'them-ready' }, theirs ? "They're ready." : "They're still picking.");
+    const inv = mm.inv[mm.me]!;
+    const key = [mm.phase, !!tip, item, dir, armed, tapped, aim, e, ctrl.sel.length, shots, mm.aim, mm.target.sunk.join(), mm.own.sunk.join(), !!theirs, inv.join(), ctrl.qItem?.k].join();
     if (key === actionsKey) return;
     actionsKey = key;
     if (!hasItems) {
-      const fire = !!turns && btn(mm.pending || mm.round.me ? 'Sent' : `Fire ${ctrl.sel.length}/${shots}`, () => ctrl.fireSalvo(), 'primary wide', 'fire');
+      const fire = !!turns && btn(mm.pending || mm.round[mm.me] ? 'Sent' : `Fire ${ctrl.sel.length}/${shots}`, () => ctrl.fireSalvo(), 'primary wide', 'fire');
       if (fire) fire.disabled = !my || ctrl.sel.length !== shots;
       side.replaceChildren(tally(mm), h('div', 'act', tip || ready || (!fire && h('p', 'small muted rules', rulesLine(mm.config))), fire));
       return;
@@ -295,8 +332,7 @@ export function battle(ctrl: Controller): Screen {
     const cost = it?.cost ?? 0;
     const pk = mm.config.pickups;
     const held = (id: number) => inv.filter((x) => x === id).length;
-    // On their turn items can be queued: what I'll have when my turn starts.
-    const later = mm.phase === 'theirTurn';
+    // A queued item is paid from what I'll have when my turn starts.
     const at = later ? Math.min(ENERGY_CAP, e + 1) : e;
     const verb = my ? 'fire' : 'queue';
     items.replaceChildren(
@@ -325,7 +361,7 @@ export function battle(ctrl: Controller): Screen {
     );
     const rot = btn(dn || 'Rotate', () => (dir++, render()), '', 'item-dir', 'rotate');
     rot.style.visibility = dn ? '' : 'hidden';
-    const fire = btn(my ? 'Fire' : 'Queue', () => fireItem(aim), 'primary', 'item-fire');
+    const fire = btn(my || many ? 'Fire' : 'Queue', () => fireItem(aim), 'primary', 'item-fire');
     fire.disabled = !(my || later) || !armed || !itemAttack(aim);
     // Energy, or (pickups) items held.
     const [have, cap] = pk ? [inv.length, HOLD_CAP] : [e, ENERGY_CAP];
@@ -344,7 +380,7 @@ export function battle(ctrl: Controller): Screen {
         h(
           'p',
           'item-hint small',
-          h('span', { cls: it ? '' : 'muted' }, !it ? (my ? 'Fire a shot, or pick an item.' : 'Queue shots, or an item.') : `${short(it.id)}: ${it.desc.toLowerCase()}. ${tapped ? `Tap again to ${verb}.` : 'Pick a target.'}`),
+          h('span', { cls: it ? '' : 'muted' }, !it ? (my ? 'Fire a shot, or pick an item.' : many ? 'Wait for your turn.' : 'Queue shots, or an item.') : `${short(it.id)}: ${it.desc.toLowerCase()}. ${tapped ? `Tap again to ${verb}.` : 'Pick a target.'}`),
           it && ' ',
           it && h('button', { cls: 'textlink', onclick: () => pick(null) }, 'Cancel'),
         ),
@@ -361,13 +397,18 @@ export function battle(ctrl: Controller): Screen {
     const theirTurn = mm.phase === 'theirTurn';
     if (theirTurn && phase !== mm.phase) theirTurns++;
     phase = mm.phase;
-    if (!my && !theirTurn) item = aim = null;
+    if (!my && !(theirTurn && !many)) item = aim = null;
+    if (many) {
+      who.update(mm);
+      target.el.querySelector('.cells')!.setAttribute('aria-label', ctrl.who(mm.aim) + "'s waters");
+    }
     const q = ctrl.queue;
     const qi = ctrl.qItem;
     const qName = qi?.k === 'item' ? short(qi.item) : '';
     const qNames = [qName, ...q.map((c) => cellName(c, n))].filter(Boolean).join(', ');
     el.dataset.turn = theirTurn ? 'them' : 'me';
-    stripText.textContent = s.banner ?? (my ? 'Your turn' : mm.phase !== 'awaitingAnswer' ? 'Their turn' : mm.config.turns > 1 ? 'Waiting for them' : 'Firing…');
+    const turn = many ? (mm.out[mm.me] ? 'Watching · ' : '') + ctrl.who(mm.turn) + "'s turn" : 'Their turn';
+    stripText.textContent = s.banner ?? (my ? 'Your turn' : mm.phase !== 'awaitingAnswer' ? turn : mm.config.turns > 1 ? 'Waiting for them' : 'Firing…');
     const dn = dirName();
     const r = ctrl.lastResult;
     stripSub.textContent = s.banner
@@ -391,7 +432,7 @@ export function battle(ctrl: Controller): Screen {
     own.el.classList.toggle('live', theirTurn);
     own.el.classList.toggle('dim', !theirTurn);
     // A sent salvo stays marked until the answer lands.
-    const out = mm.pending ?? mm.round.me?.[0];
+    const out = mm.pending ?? mm.round[mm.me]?.[0];
     const sent = out?.k === 'fire' ? out.cells : ctrl.sel;
     const lane = atk?.k === 'item' && atk.item === 1;
     const tm = model(g, mm.target, { sel: sent, preview, lane, queue: q, anim: ctrl.fx.target });
@@ -402,7 +443,18 @@ export function battle(ctrl: Controller): Screen {
     renderActions(mm);
     theirs.replaceChildren(fleetList(g, 'Enemy ships', mm.target));
     yours.replaceChildren(fleetList(g, 'Your ships', mm.own, mm.fleet));
-    stall.replaceChildren(s.stalled ? h('div', 'callout', h('p', null, "Opponent isn't responding."), btn('Leave', () => ctrl.leaveStalled(), 'primary')) : '');
+    // 3 or 4 players: the host can take the silent player out, and the game goes on.
+    const idle = ctrl.who(mm.open?.at ?? mm.turn);
+    stall.replaceChildren(
+      s.stalled
+        ? h(
+            'div',
+            'callout',
+            h('p', null, many ? idle + " isn't responding." : "Opponent isn't responding."),
+            h('div', 'row-btns', many && ctrl.role === 'host' && btn('Remove ' + idle, () => ctrl.kick(), 'primary', 'kick'), btn('Leave', () => ctrl.leaveStalled(), many ? '' : 'primary')),
+          )
+        : '',
+    );
     runTimer(mm);
   }
   render();

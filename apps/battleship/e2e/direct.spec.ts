@@ -76,7 +76,7 @@ test.describe('direct-link fallback (offline-safe)', () => {
     await connectDirect(A, B, 'Items', ['Pickups']);
     await expect(B.locator('.rules')).toContainText('Item pickups');
     await readyBoth(A, B);
-    type W = { __bs: { state(): { match: { target: { pick: Map<number, number>; shot: Set<number> }; inv: { me: number[] }; stats: { me: { items: number } } } } } };
+    type W = { __bs: { state(): { match: { target: { pick: Map<number, number>; shot: Set<number> }; inv: number[][]; stats: { items: number }[] } } } };
     const sq = (p: typeof A) => p.evaluate(() => [...(window as unknown as W).__bs.state().match.target.pick.keys()]);
     let p = await waitTurn(A, B);
     if (p === B) {
@@ -87,7 +87,7 @@ test.describe('direct-link fallback (offline-safe)', () => {
     await expect(A.locator(`.a-target .cell[data-i="${cell}"]`)).toHaveAttribute('aria-label', /item square/);
     await expect(A.locator('.a-target .pick')).toHaveCount((await sq(A)).length);
     await targetCell(A, cell!).click();
-    await expect.poll(() => A.evaluate(() => (window as unknown as W).__bs.state().match.inv.me.length)).toBe(1);
+    await expect.poll(() => A.evaluate(() => (window as unknown as W).__bs.state().match.inv[0]!.length)).toBe(1);
     await expect(A.locator('#energy')).toHaveText('1/3');
     await expect(A.locator('#strip')).toContainText('Got ');
     // Their turn: the held item is enabled; aim it and queue it.
@@ -99,8 +99,8 @@ test.describe('direct-link fallback (offline-safe)', () => {
     await expect(A.locator('.strip-sub')).toContainText('Next: ');
     await expect(A.locator('.item[aria-pressed="true"]')).toHaveCount(0);
     await targetCell(B, 98).click();
-    await expect.poll(() => A.evaluate(() => (window as unknown as W).__bs.state().match.stats.me.items)).toBe(1);
-    expect(await A.evaluate(() => (window as unknown as W).__bs.state().match.inv.me.length)).toBe(0);
+    await expect.poll(() => A.evaluate(() => (window as unknown as W).__bs.state().match.stats[0]!.items)).toBe(1);
+    expect(await A.evaluate(() => (window as unknown as W).__bs.state().match.inv[0]!.length)).toBe(0);
     await playOut(A, B, A);
     await expect(A.locator('#verdict')).toHaveText('Fleet verified');
     await expect(B.locator('#verdict')).toHaveText('Fleet verified');
@@ -151,8 +151,8 @@ test.describe('direct-link fallback (offline-safe)', () => {
         p = await waitTurn(A, B);
       }
       // Give both sides' view of A's energy 6 (test shortcut).
-      await A.evaluate(() => ((window as any).__bs.state().match.energy.me = 6));
-      await B.evaluate(() => ((window as any).__bs.state().match.energy.them = 6));
+      await A.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
+      await B.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
       await A.evaluate(() => (window as any).__bs.ctrl.emit());
       // Picking an item must not shift the layout (desktop: the boards sit side by side).
       const before = await A.locator('.a-own').boundingBox();
@@ -167,7 +167,7 @@ test.describe('direct-link fallback (offline-safe)', () => {
       if (name === 'Line strike') await expect(A.locator('#strip')).toContainText('You sank their Cruiser');
       await targetCell(B, bWater++).click();
     }
-    const stats = await A.evaluate(() => (window as any).__bs.state().match.stats.me.items);
+    const stats = await A.evaluate(() => (window as any).__bs.state().match.stats[0]!.items);
     expect(stats).toBe(4);
     await playOut(A, B, A);
     await expect(A.locator('#verdict')).toHaveText('Fleet verified');

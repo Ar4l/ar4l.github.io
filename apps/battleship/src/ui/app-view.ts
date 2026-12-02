@@ -42,6 +42,7 @@ export function mountApp(root: HTMLElement, ctrl: Controller): void {
   const leave = h('button', { cls: 'textlink', id: 'leave', onclick: () => (live() ? confirm(true) : ctrl.leave()) }, 'Leave');
   const yes = h('button', { cls: 'textlink ask', id: 'leave-yes', 'aria-label': 'Leave this game', onclick: () => ctrl.leave() }, 'Leave');
   const stay = h('button', { cls: 'textlink ask', id: 'stay', 'aria-label': 'Stay in this game', onclick: () => (confirm(false), leave.focus()) }, 'Stay');
+  const ask = h('p', 'ask');
   const meta = h('div', 'meta small mono muted');
   // In the header row, in place of the brand, so the board below never moves under a finger.
   const lost = h('p', { cls: 'status-line small', id: 'lost', role: 'status' }, blink(), 'Connection lost. Waiting…');
@@ -51,7 +52,7 @@ export function mountApp(root: HTMLElement, ctrl: Controller): void {
     h('div', 'brand', mark(), h('span', null, 'Battleship')),
     meta,
     lost,
-    h('p', 'ask', 'Leave game?'),
+    ask,
     yes,
     stay,
     leave,
@@ -96,6 +97,8 @@ export function mountApp(root: HTMLElement, ctrl: Controller): void {
       scrollTo(0, 0);
     } else screen?.update?.();
     const inGame = live() || s.s === 'end';
+    // 3 or 4 players run through the host.
+    ask.textContent = ctrl.n > 2 && ctrl.role === 'host' ? 'End game for all?' : 'Leave game?';
     header.classList.toggle('is-home', s.s === 'home');
     leave.hidden = !inGame;
     header.classList.toggle('is-lost', !(lost.hidden = !(ctrl.lost && live())));

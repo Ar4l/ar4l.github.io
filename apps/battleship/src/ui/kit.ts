@@ -97,15 +97,18 @@ export function settings(ctrl: Controller): HTMLElement {
         h('span', { cls: 'track', 'aria-hidden': 'true' }),
       );
     const ru = c.russian;
+    // 3 or 4 players: no simultaneous salvo, no pickups.
+    const many = ctrl.n > 2;
     const always = ru ? 'Always on in Russian' : '';
     const salvo = c.turns ? 'One-shot turns only' : '';
     wrap.replaceChildren(
       seg('Fleet', 'russian', [[false, 'Standard'], [true, 'Russian']], ru ? 'Ten ships, 1×4 to 4×1, none touching.' : 'Four to eight ships, by map size.'),
-      seg('Turns', 'turns', [[0, 'One shot'], [1, 'Salvo'], [2, 'Simultaneous']], TURN_DESC[c.turns]),
+      seg('Turns', 'turns', [[0, 'One shot'], [1, 'Salvo'], [2, 'Simultaneous']], TURN_DESC[c.turns], (v) => many && v > 1),
       seg('Map', 'size', SIZES.map((n, i) => [i as Size, `${n}×${n}`]), ru ? 'Always 10×10 in Russian.' : MAP_DESC[Math.min(c.size, 2)], (v) => ru && v !== 1),
       seg('Turn timer', 'timer', TIMERS.map((t) => [t, t ? t + ' s' : 'Off'])),
       h('div', 'switches', toggle('Items', 'items', salvo || 'Sonar, torpedoes and strikes', !!salvo), toggle('Extra shot after a hit', 'extraShot', salvo || always), toggle("Ships can't touch", 'noTouch', always)),
-      c.items ? seg('Items from', 'pickups', [[false, 'Energy'], [true, 'Pickups']], c.pickups ? 'Shoot item squares to collect items, up to 3.' : '+1 energy a turn, items cost energy.') : '',
+      c.items ? seg('Items from', 'pickups', [[false, 'Energy'], [true, 'Pickups']], c.pickups ? 'Shoot item squares to collect items, up to 3.' : '+1 energy a turn, items cost energy.', (v) => many && v) : '',
+      many ? h('p', 'small muted', 'Simultaneous salvo and item pickups are for two players.') : '',
     );
   };
   render();

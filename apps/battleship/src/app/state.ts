@@ -1,7 +1,7 @@
 import type { Match } from '../game/engine';
 import type { Fleet } from '../game/types';
 
-export type NoticeKind = 'room-full' | 'failed' | 'left' | 'away' | 'version' | 'invalid-move' | 'bad-link';
+export type NoticeKind = 'room-full' | 'failed' | 'left' | 'host-left' | 'away' | 'version' | 'invalid-move' | 'bad-link';
 export type VerdictState = 'pending' | 'verified' | 'cheat' | 'unverified';
 
 export type AppState =
@@ -22,7 +22,8 @@ export type AppState =
       reason?: string;
       /** Their check of my fleet: null = not yet received. */
       theirVerdict: boolean | null;
-      theirFleet?: Fleet;
+      /** Revealed fleets, by seat. */
+      fleets: Fleet[];
       rematch: { me: boolean; them: boolean };
       peerLeft: boolean;
       editing?: boolean;

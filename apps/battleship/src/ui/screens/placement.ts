@@ -191,8 +191,9 @@ export function placement(ctrl: Controller): Screen {
     randomize.disabled = ready.disabled = me;
     rot.disabled = me || geo().fleet[sel] === 1;
     // The waiting state shows where the player just tapped.
-    ready.lastChild!.textContent = me ? (s.ready.them ? 'Starting…' : 'Waiting for opponent…') : 'Ready';
-    hint.replaceChildren(!me && s.ready.them ? h('span', { id: 'opp-ready' }, 'Opponent ready') : 'Drag to move. Tap a ship to rotate.');
+    const many = ctrl.n > 2;
+    ready.lastChild!.textContent = me ? (s.ready.them ? 'Starting…' : many ? 'Waiting for the others…' : 'Waiting for opponent…') : 'Ready';
+    hint.replaceChildren(!me && s.ready.them ? h('span', { id: 'opp-ready' }, many ? 'The others are ready' : 'Opponent ready') : 'Drag to move. Tap a ship to rotate.');
   }
   render();
   return { el, update: render };

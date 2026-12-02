@@ -1,7 +1,8 @@
 /**
  * All Trystero usage lives here. Trystero (torrent strategy) only does
  * matchmaking and SDP signalling; the game runs over our own negotiated
- * data channel on the peer connection it sets up.
+ * data channel on the peer connection it sets up. A room is a star: up to
+ * three guests each connect to the host, never to each other.
  */
 import { STUN, fromChannel, gameChannel, type Transport } from './transport';
 
@@ -17,8 +18,9 @@ const sockets = (T: Trystero): WebSocket[] => Object.values((T.getRelaySockets a
 
 /** Only the events that apply to the role are fired. */
 export interface RoomEvents {
+  /** Guest: the channel to the host. Host: the channel to one more guest (up to 3). */
   transport(t: Transport): void;
-  /** Guest: host already has an opponent. */
+  /** Guest: the host has 3 guests already, or has started the game. */
   full(): void;
   /** ICE failed after signalling. */
   failed(): void;
@@ -38,14 +40,18 @@ interface Hs {
 
 export const randomCode = (): number => 1000 + (crypto.getRandomValues(new Uint32Array(1))[0]! % 9000);
 
-export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): { leave(): void } {
+/** `lock` (host): take no more guests and stop the tracker traffic. */
+export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): { leave(): void; lock(): void } {
   const host = role === 'host';
   let left = false;
   let room: ReturnType<Trystero['joinRoom']> | null = null;
+  /** Guest: the host, once its channel is being set up. */
   let opponent: string | null = null;
-  let reserved: string | null = null;
   let hostId: string | null = null;
   let transport: Transport | null = null;
+  /** Host: guests by peer id, null until their channel opens; and whether the game has started. */
+  const guests = new Map<string, Transport | null>();
+  let locked = false;
   const idle = new Set<string>();
   const t0 = Date.now();
   /** When the page last went to the background, and when the current room was joined. */
@@ -56,10 +62,16 @@ export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): 
     room?.leave().catch(() => {});
     room = null;
   };
-  /** A peer dropped out before our channel opened: unlock the room for the next one. */
-  const forget = (id?: string) => {
-    if (reserved === id) reserved = null;
+  /** A peer dropped out before our channel opened: free its place for the next one. */
+  const forget = (id = '') => {
+    if (!guests.get(id)) guests.delete(id);
     if (!transport && (opponent === id || hostId === id)) opponent = hostId = null;
+  };
+  /** Once nobody else is wanted: the guest needs no tracker, the host keeps one socket so a latecomer still hears "room full". */
+  const quiet = (T: Trystero) => {
+    T.pauseRelayReconnection();
+    let keep = host;
+    for (const s of sockets(T)) (keep && s.readyState === 1 ? (keep = false) : s.close());
   };
 
   const join = async (c: number) => {
@@ -86,11 +98,11 @@ export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): 
           const say = (busy: boolean) => send({ r: host ? 'h' : 'g', busy, t: t0 } as never);
           const hear = async () => (await receive()).data as unknown as Hs;
           if (host) {
-            if (opponent || reserved) {
+            if (locked || guests.size > 2) {
               await say(true);
               throw new Error('busy');
             }
-            reserved = id;
+            guests.set(id, null);
             try {
               await say(false);
               const d = await hear();
@@ -122,26 +134,36 @@ export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): 
       },
     ));
     r.onPeerJoin = (id) => {
-      if (opponent || id !== (host ? reserved : hostId)) return;
-      opponent = id;
       const peers = r.getPeers();
-      for (const i of idle) peers[i]?.close();
       const pc = peers[id];
+      if (host) {
+        // Each guest gets its own channel; closing it lets only that guest go.
+        if (guests.get(id) !== null) return;
+        if (!pc) return forget(id);
+        return void fromChannel(gameChannel(pc), pc, () => (guests.delete(id), pc.close())).then((t) => {
+          if (!guests.has(id)) return t.close();
+          guests.set(id, t);
+          ev.transport(t);
+        });
+      }
+      if (opponent || id !== hostId) return;
+      opponent = id;
+      for (const i of idle) peers[i]?.close();
       if (!pc) return forget(id);
       void fromChannel(gameChannel(pc), pc, () => {
         left = true;
         leaveRoom();
       }).then((t) => {
         transport = t;
-        // Stop tracker traffic: the guest needs no tracker now, the host keeps
-        // one socket so a third player still hears "room full".
-        T.pauseRelayReconnection();
-        let keep = host;
-        for (const s of sockets(T)) (keep && s.readyState === 1 ? (keep = false) : s.close());
+        quiet(T);
         ev.transport(t);
       });
     };
-    r.onPeerLeave = (id) => (transport && id === opponent ? transport.end('left') : forget(id));
+    r.onPeerLeave = (id) => {
+      const t = host ? guests.get(id) : id === opponent && transport;
+      if (t) t.end('left');
+      else forget(id);
+    };
   };
 
   const restart = () => {
@@ -163,7 +185,7 @@ export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): 
 
   // Until connected: hold tracker reconnects while offline or in another app (failed tries
   // there only grow Trystero's backoff, up to 60 s), retry at once when back.
-  const net = () => left || transport || void prefetch().then((T) => (navigator.onLine && !document.hidden ? T.resumeRelayReconnection() : T.pauseRelayReconnection()));
+  const net = () => left || locked || transport || void prefetch().then((T) => (navigator.onLine && !document.hidden ? T.resumeRelayReconnection() : T.pauseRelayReconnection()));
   // The host answers an offer for 23 s. A guest away for longer (its offer went out just
   // before) comes back to a dead handshake that would fail 23 s later, and the next
   // announce is up to 2 min off: start a fresh one now.
@@ -180,7 +202,7 @@ export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): 
   // (sockets that died while the phone was in another app reconnect a moment after it returns).
   let down = false;
   const check = async () => {
-    if (left || opponent || hostId) return;
+    if (left || guests.size || opponent || hostId) return;
     if (!host) return ev.slow();
     const d = !sockets(await prefetch()).some((s) => s.readyState === 1);
     if (d !== down) ev.relaysDown((down = d));
@@ -197,6 +219,10 @@ export function openRoom(role: 'host' | 'guest', code: number, ev: RoomEvents): 
       document.removeEventListener('visibilitychange', vis);
       transport?.close();
       leaveRoom();
+    },
+    lock() {
+      locked = true;
+      void prefetch().then(quiet);
     },
   };
 }

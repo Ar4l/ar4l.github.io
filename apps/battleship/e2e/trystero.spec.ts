@@ -1,5 +1,5 @@
 import { chromium, expect, test, type Page } from '@playwright/test';
-import { frozen, player, readyBoth, setHidden, targetCell, waitTurn } from './util';
+import { codeGame, frozen, player, readyBoth, setHidden, targetCell, waitTurn } from './util';
 
 // Traces of the three-context test here raced into ENOENT; these tests need none.
 test.use({ trace: 'off' });
@@ -37,20 +37,19 @@ test.describe('@net Trystero matchmaking', () => {
     test.skip(!(await online()), 'no internet: tracker unreachable');
   });
 
-  test('code join, room lock for a third player, play continues', async ({ browser }) => {
+  test('code join, the host starts, the room is locked for a latecomer, play continues', async ({ browser }) => {
     test.setTimeout(90_000);
     const A = await player(browser);
     const B = await player(browser);
     const C = await player(browser);
     await A.goto('./');
     await A.click('#create');
-    const code = (await A.locator('#room-code').textContent())!;
-    await B.goto('./');
-    await B.locator('#code').pressSequentially(code);
-    await expect(A.locator('.placement')).toBeVisible({ timeout: 30000 });
-    await expect(B.locator('.placement')).toBeVisible({ timeout: 30000 });
+    // Nobody to play with yet.
+    await expect(A.locator('#start')).toBeDisabled();
+    await A.goto('./');
+    const code = await codeGame(A, [B], false);
     await C.goto('./#' + code);
-    await expect(C.locator('#notice')).toContainText(`Game ${code} already has two players.`, { timeout: 30000 });
+    await expect(C.locator('#notice')).toContainText(`Game ${code} is full or has already started.`, { timeout: 30000 });
     await readyBoth(A, B);
     const p = await waitTurn(A, B);
     await targetCell(p!, 0).click();
@@ -64,12 +63,7 @@ test.describe('@net Trystero matchmaking', () => {
       const B = await player(browser);
       // A mid-range phone: the host creates its channel well after the guest.
       await (await A.context().newCDPSession(A)).send('Emulation.setCPUThrottlingRate', { rate: 6 });
-      await A.goto('./');
-      await A.click('#create');
-      const code = (await A.locator('#room-code').textContent())!;
-      await B.goto('./#' + code);
-      await expect(A.locator('.placement')).toBeVisible({ timeout: 30000 });
-      await expect(B.locator('.placement')).toBeVisible({ timeout: 30000 });
+      await codeGame(A, [B]);
       await A.context().close();
       await B.context().close();
     }
@@ -81,10 +75,7 @@ test.describe('@net Trystero matchmaking', () => {
     const B = await player(browser);
     await trackSockets(A);
     await trackSockets(B);
-    await A.goto('./');
-    await A.click('#create');
-    const code = (await A.locator('#room-code').textContent())!;
-    await B.goto('./#' + code);
+    await codeGame(A, [B]);
     await readyBoth(A, B);
     await expect.poll(() => openSockets(B)).toBe(0);
     await expect.poll(() => openSockets(A)).toBeLessThanOrEqual(1);
@@ -103,6 +94,10 @@ test.describe('@net Trystero matchmaking', () => {
     await A.click('#create');
     const code = (await A.locator('#room-code').textContent())!;
     await B.goto('./#' + code);
+    // In the lobby until the host starts.
+    await expect(B.locator('main')).toContainText('Waiting for the host to start', { timeout: 30000 });
+    await expect(A.locator('#roster')).toContainText('You, Friend');
+    await A.click('#start');
     await expect(A.locator('.placement')).toBeVisible({ timeout: 30000 });
     await expect(B.locator('.placement')).toBeVisible({ timeout: 30000 });
   });
@@ -115,12 +110,7 @@ test.describe('@net Trystero matchmaking', () => {
     try {
       const A = await player(browser);
       const B = await player(await chromium.connect(server.wsEndpoint()));
-      await A.goto('./');
-      await A.click('#create');
-      const code = (await A.locator('#room-code').textContent())!;
-      await B.goto('./#' + code);
-      await expect(A.locator('.placement')).toBeVisible({ timeout: 30000 });
-      await expect(B.locator('.placement')).toBeVisible({ timeout: 30000 });
+      await codeGame(A, [B]);
       await readyBoth(A, B);
       await setHidden(B, true);
       // Chromium reports 'disconnected' after about 5 s and 'failed' at about 16 s. Neither

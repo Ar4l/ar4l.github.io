@@ -739,6 +739,23 @@ input {
   padding: 0;
   text-align: left;
 }
+/* 3 or 4 players: opponent tabs in place of the target board's heading, as wide as its cells. */
+.who {
+  width: auto;
+  margin: 0 0 6px 16px;
+}
+.who label {
+  min-width: 0;
+}
+.who span {
+  display: block;
+  height: 36px;
+  line-height: 36px;
+  font-size: 14px;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 /* ---------- placement ---------- */
 .placement {
@@ -1339,6 +1356,9 @@ input {
   .end-boards div + div .cap {
     padding-left: 20px;
     text-align: center;
+  }
+  .who {
+    margin-left: 20px;
   }
   .a-theirs,
   .a-yours,

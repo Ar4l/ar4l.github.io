@@ -15,10 +15,11 @@ const cfg = (c: Partial<Config> = {}): Config => cfgOf({ items: true, ...c });
 function transcript(fleet: Fleet, attacks: Attack[]): { attack: Attack; answer: Answer }[] {
   const shot = new Set<number>();
   const out = [];
-  const m = createMatch(cfg(), fleet, false);
+  const m = createMatch(cfg(), fleet, 1);
   for (const attack of attacks) {
+    m.turn = 1;
     m.phase = 'theirTurn';
-    m.energy.them = 6;
+    m.energy[1] = 6;
     const r = remoteAttack(m, attack);
     if ('cheat' in r) throw new Error(r.cheat);
     out.push({ attack, answer: r.answer });
@@ -113,16 +114,17 @@ describe('verifyOpponent', () => {
     const c = cfg({});
     const salt = randomBytes(16);
     const commit = await commitBoard(salt, FLEET_B, c);
-    const A = createMatch(c, FLEET_A, true);
+    const A = createMatch(c, FLEET_A, 0);
     const shot = new Set<number>();
     for (const cell of [9, 19, 50, 1]) {
+      A.turn = 0;
       A.phase = 'myTurn';
       const atk: Attack = { k: 'fire', cells: [cell] };
       localAttack(A, atk);
       expect(applyAnswer(A, resolveAttack(G, FLEET_B, shot, atk))).toEqual({ ok: true });
       shot.add(cell);
     }
-    expect(await verifyOpponent(c, commit, salt, FLEET_B, A.transcript)).toEqual({ ok: true });
+    expect(await verifyOpponent(c, commit, salt, FLEET_B, A.log[1]!)).toEqual({ ok: true });
   });
 });
 
@@ -133,11 +135,12 @@ describe('verifyOpponent on a Large board with islands', () => {
     const fleet = randomFleet(g, seededRng(5));
     const salt = randomBytes(16);
     const commit = await commitBoard(salt, fleet, c);
-    const D = createMatch(c, fleet, false);
+    const D = createMatch(c, fleet, 1);
     const t = [];
     for (const attack of [{ k: 'fire', cells: [0] }, { k: 'item', item: 1, a: 4, b: 1 }, { k: 'item', item: 2, a: 13, b: 0 }, { k: 'item', item: 4, a: 50, b: 0 }] as Attack[]) {
+      D.turn = 1;
       D.phase = 'theirTurn';
-      D.energy.them = 6;
+      D.energy[1] = 6;
       const r = remoteAttack(D, attack);
       if ('cheat' in r) throw new Error(r.cheat);
       t.push({ attack, answer: r.answer });

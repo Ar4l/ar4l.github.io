@@ -54,7 +54,7 @@ export function home(ctrl: Controller, prefill = ''): Screen {
       'div',
       'home-main',
       h('h1', 'wordmark', mark(), h('span', null, 'Battleship')),
-      h('p', 'lede muted', 'Two players. Peer-to-peer. No sign-up.'),
+      h('p', 'lede muted', 'Two to four players. Peer-to-peer. No sign-up.'),
       create,
       h('div', 'divider label', 'Or join with a code'),
       h('div', 'join', h('div', 'code mono', input, h('div', { cls: 'boxes', 'aria-hidden': 'true' }, boxes)), join),

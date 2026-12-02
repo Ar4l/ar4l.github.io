@@ -43,6 +43,24 @@ Tick items (`[x]`) when done and verified. Owner in brackets.
 - [x] Storage blocked (private mode): stats live in memory for the session, nothing throws [logic]
 - [x] Unit tests (log, summary, storage blocked, HELLO, controller), e2e (series after a game and a rematch on both sides, Stats totals and reset, axe on Stats) [tests]
 
+## Round 8: 3 and 4 players
+- [x] Engine by seat: a board, energy and stats per player, turns round the seats, a sunk fleet is out, last fleet afloat wins [logic]
+- [x] Free-for-all: pick one opponent a turn; One shot and Salvo turns, energy items, extra shot, no-touch, every fleet and map, turn timer [logic + ui]
+- [x] Code lobby for up to 4: the list of players, the host presses Start; simultaneous salvo and Pickups lock with a third player [logic + ui]
+- [x] The host relays the guests' moves (protocol 7: PLAYERS, a target seat on FIRE and USE) [logic]
+- [x] A player who leaves or loses the link is skipped; the host can remove a silent player; the host leaving ends the game [logic + ui]
+- [x] Opponent tabs on the battle and end screens; names in the turn bar and result line [ui]
+- [x] Every fleet checked at the end; an illegal move removes that player [logic]
+- [x] Unit tests (engine by seat, codec, whole games of 3 and 4 through a relaying host, leaving, removing, cheating), e2e over the matchmaking network (3 players with a rematch; 4 with one leaving and the host leaving) [tests]
+
+## Round 8 notes
+
+- PLAN.md §15 has the rules, the star topology and why not a mesh, and what happens when a player leaves.
+- A two-player code game now waits for the host's Start too, since the host can't know whether a third player is coming. The direct link still starts at once.
+- Seats are fixed once the game starts. A seat that left stays empty in rematches; its tab is not shown.
+- Not built for 3 and 4 players: simultaneous salvo, Pickups, prefire, the direct link, a series score, head to head.
+- The size budget went from 46.0 to 49.0 KB (48,760 B measured, +2.76 KB). Nothing was trimmed to pay for it.
+
 ## Round 7 notes
 
 - Stored as one log entry per finished game (`[time, winner, their id, their name, my hits, my shots, forfeit]` in `localStorage['bs:stats']`, about 45 bytes a game) rather than running totals. Appending is all every game has to load; the totals, streaks and per-friend records are summed by the lazy Stats screen (`app/summary.ts`). Head to head groups by id and shows the latest name. The log is not capped.

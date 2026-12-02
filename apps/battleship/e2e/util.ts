@@ -79,6 +79,29 @@ export async function connectDirect(A: Page, B: Page, mode: Mode = 'Classic', ex
   await expect(B.locator('.placement')).toBeVisible({ timeout: 20000 });
 }
 
+/**
+ * A code game: `A` creates it, every guest opens the #NNNN link, and once all are
+ * listed in the lobby the host starts. Returns the code.
+ */
+export async function codeGame(A: Page, guests: Page[], viaLink = true): Promise<string> {
+  await A.goto('./');
+  await A.click('#create');
+  const code = (await A.locator('#room-code').textContent())!;
+  for (const [i, B] of guests.entries()) {
+    if (viaLink) await B.goto('./#' + code);
+    else {
+      await B.goto('./');
+      await B.locator('#code').pressSequentially(code);
+    }
+    // One at a time, so the seats follow the order of `guests`.
+    await expect(A.locator('#roster')).toContainText(new RegExp(`(, [^,]+){${i + 1}}$`), { timeout: 30000 });
+    await expect(B.locator('#roster')).toBeVisible({ timeout: 30000 });
+  }
+  await A.click('#start');
+  for (const p of [A, ...guests]) await expect(p.locator('.placement')).toBeVisible({ timeout: 30000 });
+  return code;
+}
+
 export async function readyBoth(A: Page, B: Page): Promise<void> {
   await A.click('#ready');
   await B.click('#ready');

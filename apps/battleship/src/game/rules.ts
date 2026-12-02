@@ -55,11 +55,13 @@ export function makeIslands(n: number, count: number, seed: number): Set<Cell> {
 /**
  * Fill in the settings other settings imply: Russian is 10×10 with no touching, and
  * a hit shoots again under one-shot turns. Items and extra shot are one-shot turns only.
+ * `many` (3 or 4 players): simultaneous salvo becomes Salvo, and items come from energy.
  */
-export function normConfig(c: Config): Config {
+export function normConfig(c: Config, many = false): Config {
   const ru = c.russian;
-  const one = !c.turns;
-  return { ...c, items: one && c.items, pickups: one && c.items && c.pickups, extraShot: one && (ru || c.extraShot), noTouch: ru || c.noTouch, size: ru ? 1 : c.size, seed: c.seed & 0xffff };
+  const turns = many && c.turns > 1 ? 1 : c.turns;
+  const one = !turns;
+  return { ...c, turns, items: one && c.items, pickups: !many && one && c.items && c.pickups, extraShot: one && (ru || c.extraShot), noTouch: ru || c.noTouch, size: ru ? 1 : c.size, seed: c.seed & 0xffff };
 }
 
 const geos = new Map<string, Geo>();

@@ -22,7 +22,7 @@ test('a 14×14 Items battle fits one phone screen, portrait and landscape; land 
   if ((await waitTurn(A, B)) === B) await targetCell(B, 14 * 14 - 1).click();
   await waitTurn(A, B);
   await expect(A.locator('.battle')).toHaveAttribute('data-turn', 'me');
-  await A.evaluate(() => ((window as any).__bs.state().match.energy.me = 6));
+  await A.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
   await A.getByRole('button', { name: /^Torpedo/ }).tap();
   await A.locator('#item-dir').tap();
   const shot = (name: string) => !process.env.CI && A.screenshot({ path: `screenshots/12-battle-islands-${name}.png` });

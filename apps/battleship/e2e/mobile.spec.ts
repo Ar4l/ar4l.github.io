@@ -11,8 +11,8 @@ async function aOnTurnWithEnergy(A: Page, B: Page): Promise<void> {
     await targetCell(B, 99).tap();
     await waitTurn(A, B);
   }
-  await A.evaluate(() => ((window as any).__bs.state().match.energy.me = 6));
-  await B.evaluate(() => ((window as any).__bs.state().match.energy.them = 6));
+  await A.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
+  await B.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
   await A.evaluate(() => (window as any).__bs.ctrl.emit());
 }
 
@@ -128,7 +128,7 @@ test('phones: an Items game by touch alone (iPhone 13 hosts, Pixel 7 joins)', as
     await expect(A.locator('#lost')).toBeHidden();
     const board = await A.locator('.a-target').boundingBox();
     const strip = await A.locator('#strip').boundingBox();
-    await A.evaluate(() => (window as any).__bs.ctrl.t.onstate(false));
+    await A.evaluate(() => (window as any).__bs.ctrl.links.find(Boolean).onstate(false));
     await expect(A.locator('#lost')).toBeVisible();
     await expect(A.locator('#lost')).toHaveText('Connection lost. Waiting…');
     expect((await A.locator('#lost').boundingBox())!.height).toBeLessThanOrEqual(24);
@@ -136,7 +136,7 @@ test('phones: an Items game by touch alone (iPhone 13 hosts, Pixel 7 joins)', as
     expect(await A.locator('#strip').boundingBox()).toEqual(strip);
     await expect(A.locator('#leave')).toBeVisible();
     await fits(A, `battle, link lost, ${width} px`);
-    await A.evaluate(() => (window as any).__bs.ctrl.t.onstate(true));
+    await A.evaluate(() => (window as any).__bs.ctrl.links.find(Boolean).onstate(true));
     await expect(A.locator('#lost')).toBeHidden();
   }
   await A.setViewportSize(devices['iPhone 13'].viewport);
@@ -191,7 +191,7 @@ test('back from a long app switch with a dead link: an honest notice, not a forf
   await setHidden(A, false);
   expect(await A.evaluate(() => (window as any).__wl)).toEqual(['request', 'release', 'request']);
   // B stops hearing anything (its side of the link is gone), and A is away for 10 s.
-  await B.evaluate(() => ((window as any).__bs.ctrl.t.onmessage = null));
+  await B.evaluate(() => ((window as any).__bs.ctrl.links.find(Boolean).onmessage = null));
   await setHidden(A, true);
   await A.waitForTimeout(10_200);
   await setHidden(A, false);

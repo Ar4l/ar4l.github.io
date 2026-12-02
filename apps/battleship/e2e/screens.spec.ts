@@ -84,8 +84,8 @@ for (const size of SIZES)
         await expect.poll(() => me.evaluate(() => (window as any).__bs.state().match.phase)).not.toBe('awaitingAnswer');
       }
       // Bank energy for the items picture
-      await A.evaluate(() => ((window as any).__bs.state().match.energy.me = 5));
-      await B.evaluate(() => ((window as any).__bs.state().match.energy.them = 5));
+      await A.evaluate(() => ((window as any).__bs.state().match.energy[0] = 5));
+      await B.evaluate(() => ((window as any).__bs.state().match.energy[0] = 5));
       p = await waitTurn(A, B);
       if (p === B) {
         await targetCell(B, 99).click();
@@ -97,8 +97,8 @@ for (const size of SIZES)
       await expect.poll(() => A.evaluate(() => (window as any).__bs.state().match.phase)).toBe('theirTurn');
       await targetCell(B, 97).click();
       await waitTurn(A, B);
-      await A.evaluate(() => ((window as any).__bs.state().match.energy.me = 6));
-      await B.evaluate(() => ((window as any).__bs.state().match.energy.them = 6));
+      await A.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
+      await B.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
       await A.evaluate(() => (window as any).__bs.ctrl.emit());
       await A.getByRole('button', { name: /^Airstrike/ }).click();
       await targetCell(A, 52).hover();
@@ -108,7 +108,7 @@ for (const size of SIZES)
       await A.evaluate(() => {
         const m = (window as any).__bs.state().match;
         m.config.pickups = true;
-        m.inv.me = [4, 2, 0];
+        m.inv[0] = [4, 2, 0];
         m.target.pick = new Map([[27, 1], [81, 3]]);
         (window as any).__bs.ctrl.emit();
       });
@@ -116,7 +116,7 @@ for (const size of SIZES)
       await A.evaluate(() => {
         const m = (window as any).__bs.state().match;
         m.config.pickups = false;
-        m.inv.me = [];
+        m.inv[0] = [];
         m.target.pick = new Map();
         (window as any).__bs.ctrl.emit();
       });
@@ -152,9 +152,9 @@ for (const size of SIZES)
       await shot(B, `08b-leave-confirm-${tag}`);
       await B.click('#stay');
       // The link drops (the opponent switched apps): the notice sits in the header row.
-      await B.evaluate(() => (window as any).__bs.ctrl.t.onstate(false));
+      await B.evaluate(() => (window as any).__bs.ctrl.links.find(Boolean).onstate(false));
       await shot(B, `08c-link-lost-${tag}`);
-      await B.evaluate(() => (window as any).__bs.ctrl.t.onstate(true));
+      await B.evaluate(() => (window as any).__bs.ctrl.links.find(Boolean).onstate(true));
       await playOut(A, B, A);
       await expect(A.locator('#verdict')).toHaveText('Fleet verified');
       await expect(A.locator('#their-verdict')).toBeVisible();
@@ -202,7 +202,7 @@ for (const [width, height] of [[320, 740], [360, 740], [750, 342], [863, 360]] a
     await A.click('#ready');
     await B.click('#ready');
     await expect(A.locator('.battle')).toBeVisible();
-    await A.evaluate(() => ((window as any).__bs.state().match.energy.me = 6));
+    await A.evaluate(() => ((window as any).__bs.state().match.energy[0] = 6));
     await A.evaluate(() => (window as any).__bs.ctrl.emit());
     await fits(A, 'battle');
     await playOut(A, B, A);

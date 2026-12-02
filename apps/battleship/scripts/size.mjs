@@ -9,9 +9,10 @@ const KB = 1000;
 // mode, Airstrike and prefire raised it to 44 KB, and round 5 (independent fleet / turns /
 // items settings, simultaneous salvo) to 44.5 KB after trimming what it could, and round 6
 // (item pickups, scattered airstrike, item prefire) to 45.5 KB, and round 7 (stats: series score,
-// player id and name in HELLO, the game log) to 46 KB. PLAN.md §12 has the breakdown. The per-file numbers are guard rails with a little slack, so a small CSS
+// player id and name in HELLO, the game log) to 46 KB, and round 8 (3 and 4 players: the engine by seat,
+// the host relay, the lobby list and Start, opponent tabs) to 49 KB. PLAN.md §12 has the breakdown. The per-file numbers are guard rails with a little slack, so a small CSS
 // change doesn't fail a deploy while the total still fits.
-const BUDGET = { html: 6.0 * KB, entry: 25.1 * KB, trystero: 15.3 * KB, direct: 4.5 * KB, session: 46.0 * KB };
+const BUDGET = { html: 6.1 * KB, entry: 28.0 * KB, trystero: 15.3 * KB, direct: 4.5 * KB, session: 49.0 * KB };
 
 const files = [];
 const walk = (d) => readdirSync(d).forEach((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : files.push(join(d, f))));

@@ -1,6 +1,6 @@
 # Battleship: implementation plan
 
-This is a two-player online Battleship game. It is a static site built with vanilla TypeScript and Vite, and players connect peer-to-peer over WebRTC. It will be deployed later to `https://aral.cc/battleship/`, with Vite `base: '/battleship/'`. Project dir: `apps/battleship` in the `Ar4l/ar4l.github.io` repo.
+This is an online Battleship game for two players (§1 to §14) or three and four (§15, added in round 8). It is a static site built with vanilla TypeScript and Vite, and players connect peer-to-peer over WebRTC. It will be deployed later to `https://aral.cc/battleship/`, with Vite `base: '/battleship/'`. Project dir: `apps/battleship` in the `Ar4l/ar4l.github.io` repo.
 
 Everything below has been decided. Where research offered alternatives, this plan names the choice and gives a one-line reason.
 
@@ -210,13 +210,14 @@ Each frame is one message. Byte 0 is the opcode. The channel is reliable and ord
 
 | Op | Name | Layout | Bytes | Sender |
 |---|---|---|---|---|
-| 0x01 | HELLO | `01 ver=6 role(0 host,1 guest)` then UTF-8: player id (8 ASCII chars) and name (≤ 16 chars, may be empty). Decoded at any length ≥ 3, so other versions still read as a version mismatch | 11–59 | both, on channel open |
+| 0x01 | HELLO | `01 ver=7 role(0 host,1 guest)` then UTF-8: player id (8 ASCII chars) and name (≤ 16 chars, may be empty). Decoded at any length ≥ 3, so other versions still read as a version mismatch | 11–59 | both, on channel open |
+| 0x05 | PLAYERS | `05 you` then UTF-8: every name by seat, joined by `\n` (2 to 4 names; `you` is the receiver's seat) | 3–70 | host, to each guest, when someone joins or leaves the lobby (§15) |
 | 0x02 | CONFIG | `02 flags(b0 extraShot, b1 noTouch, b2 russian, b3 items, b4-5 turns 0 one shot/1 salvo/2 simultaneous, b6 pickups) timerSec(0/15/30/60) size(0..3) seedHi seedLo` | 6 | host, after HELLO and in REMATCH |
 | 0x03 | READY | `03 boardCommit[32] coinCommit[32]` | 65 | both, on Ready |
 | 0x04 | COIN | `04 nonce[16]` | 17 | both, after having sent READY **and** received the peer's READY (game 1 only) |
-| 0x10 | FIRE | `10 c1 … cn` (n = 1, or in Salvo up to the fleet size, 8 at most) | 2–11 | attacker |
+| 0x10 | FIRE | `10 c1 … cn` (n = 1, or in Salvo up to 5). With 3 or 4 players one more byte: `200 + seat attacked` | 2–7 | attacker |
 | 0x11 | ANSWER | `11` then entries `cell code` with code 0 miss, 1 hit, 2+i sunk ship i; a sunk entry is followed by two bytes `anchor vertical` | 1 + 2/entry (+2 if sunk) | defender |
-| 0x12 | USE | `12 item a b` (see §7) | 4 | attacker, Items mode |
+| 0x12 | USE | `12 item a b` (see §7). With 3 or 4 players one more byte: the seat attacked | 4–5 | attacker, Items mode |
 | 0x13 | SONAR | `13 count(0..9)` | 2 | defender |
 | 0x20 | REVEAL | `20 salt[16] fleet[2 per ship]` | 25–37 | both, at game over |
 | 0x21 | VERDICT | `21 ok(0/1)` | 2 | both, after verifying |
@@ -544,14 +545,14 @@ applyAnswer(m, answer): { m, events: UiEvent[] } | { cheat: string }
 
 | Asset | Budget (gzip -9) | Measured |
 |---|---|---|
-| `index.html` with inlined CSS | ≤ 6.0 KB | 6.0 KB |
-| app JS (entry chunk: game + proto + ui + room) | ≤ 25.1 KB | 25.0 KB |
+| `index.html` with inlined CSS | ≤ 6.1 KB | 6.0 KB |
+| app JS (entry chunk: game + proto + ui + room) | ≤ 28.0 KB | 27.7 KB |
 | Trystero chunk (lazy, trimmed) | ≤ 15.3 KB | 15.0 KB |
 | direct-link chunks (lazy: SDP packing, fallback flows and screens) | ≤ 4.5 KB | 4.0 KB |
-| **Code game total (html + entry + Trystero)** | **≤ 46.0 KB hard** | **46.0 KB** |
+| **Code game total (html + entry + Trystero)** | **≤ 49.0 KB hard** | **48.8 KB** |
 | Stats screen (lazy, on opening it) / home illustration (lazy, wide screens only) | – | 1.6 KB / 0.3 KB |
 
-Measured values are approximate (rounded, as of round 6); `npm run size` prints exact ones. Only the total is hard (40 KB until round 4, which raised it to 44 KB for board sizes, islands, Russian mode, Airstrike, prefire and the one-screen mobile battle; round 5 raised it to 44.5 KB for the independent rule settings and simultaneous salvo, about 0.5 KB before trimming and 0.42 KB after; round 6 raised it to 45.5 KB for Pickups, the scattered Airstrike and item prefire, 0.88 KB after trimming its own code; round 7 raised it to 46.0 KB (45,997 B, +0.51 KB) for stats: the id and name in HELLO, the series score, the name field and the game log, about 0.58 KB, with 0.07 KB paid back by loading the home illustration only on wide screens. The stats are stored as a per-game log so that only appending a game ships in the entry; the lazy Stats screen sums it up); the per-file rows are guard rails with some slack so a small CSS change doesn't fail a deploy while the total still fits. The mobile round moved 0.5 KB of rail from Trystero to the entry: it trimmed Trystero's unused stream and track bookkeeping (0.3 KB) to pay for the wake lock, the background ping and the iOS audio unlock. Mobile round 2 moved another 0.4 KB the same way: Trystero's per-peer track plumbing and public media methods went (0.3 KB) to pay for the relay re-check, the wake-lock idle cap and the in-app browser hint. The round 6 review fixes (hold-full pickup notice, item bar reset after queueing) moved 0.1 KB of unused Trystero rail to the entry; the total budget did not change.
+Measured values are approximate (rounded, as of round 8); `npm run size` prints exact ones. Only the total is hard (40 KB until round 4, which raised it to 44 KB for board sizes, islands, Russian mode, Airstrike, prefire and the one-screen mobile battle; round 5 raised it to 44.5 KB for the independent rule settings and simultaneous salvo, about 0.5 KB before trimming and 0.42 KB after; round 6 raised it to 45.5 KB for Pickups, the scattered Airstrike and item prefire, 0.88 KB after trimming its own code; round 7 raised it to 46.0 KB (45,997 B, +0.51 KB) for stats: the id and name in HELLO, the series score, the name field and the game log, about 0.58 KB, with 0.07 KB paid back by loading the home illustration only on wide screens. The stats are stored as a per-game log so that only appending a game ships in the entry; the lazy Stats screen sums it up); round 8 raised it to 49.0 KB (48,760 B, +2.76 KB) for 3 and 4 players (§15): the engine by seat, the lobby list and Start, the host relay, players leaving mid-game, opponent tabs and names in the result lines. It runs in the same engine and controller as a two-player game, so it can't be split into a chunk of its own; the per-file rows are guard rails with some slack so a small CSS change doesn't fail a deploy while the total still fits. The mobile round moved 0.5 KB of rail from Trystero to the entry: it trimmed Trystero's unused stream and track bookkeeping (0.3 KB) to pay for the wake lock, the background ping and the iOS audio unlock. Mobile round 2 moved another 0.4 KB the same way: Trystero's per-peer track plumbing and public media methods went (0.3 KB) to pay for the relay re-check, the wake-lock idle cap and the in-app browser hint. The round 6 review fixes (hold-full pickup notice, item bar reset after queueing) moved 0.1 KB of unused Trystero rail to the entry; the total budget did not change.
 
 - The first plan (9 KB entry, 37 KB target) underestimated the UI and anti-cheat code. Instead of raising the budget, the Trystero chunk was trimmed from 22.0 KB to 15.6 KB (`build/trystero/`: no media, no public actions, a one-frame JSON wire for internal messages, no room-password challenge), Vite's preload helper was replaced by a pass-through, the CSS was merged and deduplicated, and the game, protocol and UI modules were rewritten more compactly.
 - No fonts, images or audio files. The favicon is an inline SVG data URI.
@@ -641,3 +642,43 @@ The npm scripts are:
 7. Visual polish against §9, screenshot baselines, the size check and a final `npm run check`.
 
 The repo's `.github/workflows/pages.yml` deploys `dist/` to `/battleship/` on the user site. `base: '/battleship/'` and hash routing make it a plain copy of `dist/`.
+
+---
+
+## 15. Three and four players (round 8)
+
+**Rules.** A free-for-all. Players are seats 0 to n-1 in the order they joined; the host is seat 0. Turns go round the seats. On your turn you pick one opponent and attack their board with a shot, a salvo or an item, exactly as in a two-player game. Every player sees every attack and its answer, so each board has one public record and a cell is fired at once, whoever fires. A fleet that is fully sunk is out: its seat is skipped and the player watches. The last fleet afloat wins.
+
+| Topic | Decision | Why |
+|---|---|---|
+| Whom a shot hits | The one opponent you pick | Choosing a target is the fun of a free-for-all: gang up on the leader, or finish a weak fleet. A shot that lands on every board at once leaves nothing to choose. |
+| Who starts | Game 1: XOR of the first byte of every revealed coin nonce, mod n. A rematch: the next seat. | The two-player coin toss, extended. With two players it gives the same result as before. |
+| Salvo | Shots = ships you have afloat, at most 5, all at one board | Same rule as two players |
+| Extra shot | A hit shoots again, also after sinking a player's last ship | Same rule as two players |
+| Two players only | Simultaneous salvo, Pickups, prefire, the direct link | Each needs its own design for more players. `normConfig(config, many)` turns simultaneous into Salvo and Pickups into energy; the lobby locks both options once a third player is in. |
+| Stats | A game counts as a win or a loss in the totals. No head-to-head record, no series score. | Head to head has no clear meaning with three players |
+
+**Topology: a star.** Every guest has one connection, to the host (`net/room.ts` takes up to three guests until the host presses Start, then locks). The host passes each guest frame on to the other guests with one byte in front, `240 + sender's seat`, and then acts on it itself. A guest reads a frame without that byte as the host's. Link-level frames (HELLO, PING, PONG) are not passed on.
+
+| Alternative | Why not |
+|---|---|
+| Full mesh | 6 connections for 4 players instead of 3, each needing its own NAT traversal with STUN only. Worse, the players have no common order of events: when one drops mid-move, the others can end up with different boards and a different player on turn. |
+
+The star has two costs. When the host leaves, the game ends for every guest (notice "The host left or lost connection", no result counted). And a guest's moves reach the other guests through the host, so the fleet check (§6) relies on the host passing them on unchanged. A lying player is still caught: everyone checks every revealed fleet against the full record of that board.
+
+**Lobby.** A guest that connects exchanges HELLO with the host and takes the next seat. The host then sends every guest PLAYERS (their seat and all names), and again whenever a guest leaves the lobby, which closes up the seats. A guest shows "Waiting for the host to start" with the list. The host's Start sends CONFIG; from then on seats are fixed, and a seat that leaves stays empty until everyone goes home. A direct link has no lobby: PLAYERS and CONFIG follow the HELLO at once.
+
+**A player leaves** (BYE, a dead link, or removed by the host). The host tells the other guests with that player's BYE. In the lobby and with two players nothing changes from before. Otherwise the game goes on:
+- Placement: the game starts once everyone else is ready.
+- Battle: `drop(match, seat)`. Their turn passes on. An attack on them that has no answer yet never happened: the attacker gets the energy back and moves again. An attack by them still gets its answer, with no extra shot. With one player left, that player wins.
+- End: the rematch waits for the players who are still there.
+
+An attack that reaches the others after its target left is ignored, so a guest whose move crossed the BYE ends in the same state as everyone else.
+
+**A player nobody hears from.** With a turn timer the stall notice comes 15 s after the timer, as before; without one, after 90 s of somebody else's turn. With 3 or 4 players the host's notice has "Remove <name>", and the others can only leave.
+
+**Cheating.** An illegal move or an impossible answer is public, so every honest player sees it at the same point: the player is removed ("Kim was removed: they fired 2 shots, expected 1") and the game goes on. If the host is the one, the guests stop with the "invalid move" notice. At the end every fleet is checked; a failed check names the player ("Kim: Cheating detected: they reported a miss at A1 but a ship was there"). VERDICT is not sent.
+
+**Engine (`game/engine.ts`).** `Match` holds everything by seat: `boards`, `out` (0 playing, 1 sunk, 2 left), `energy`, `inv`, `stats`, `log` (per board, the attacks on it with their answers, replayed at reveal). `me` is my seat, `turn` the seat on turn, `aim` the opponent whose board I look at; `target` and `own` are `boards[aim]` and `boards[me]`. `open` is the attack waiting for its answer, mine or one between two others. `phase` and `winner` keep their two-player meaning from my point of view ('theirTurn' is anyone else's turn, 'them' anyone else winning).
+
+**UI.** With 3 or 4 players the heading of the target board is a row of tabs, one per opponent still in: name, ships afloat, ▸ on the player on turn. A tab picks whose board I look at and attack. The turn bar and the result line use names ("Sam's turn", "Sam fired at Kim's C7: hit"). The end screen has the same tabs to look at every revealed fleet.

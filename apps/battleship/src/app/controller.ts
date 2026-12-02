@@ -1,6 +1,6 @@
 import { cellName as name } from '../game/board';
-import { bytesEqual, commitBoard, commitCoin, hostStarts, randomBytes } from '../game/commit';
-import { applyAnswer, createMatch, legalAttack, localAttack, remoteAttack, shotsAllowed, untargeted, type Match } from '../game/engine';
+import { bytesEqual, commitBoard, commitCoin, randomBytes } from '../game/commit';
+import { applyAnswer, createMatch, drop, legalAttack, localAttack, remoteAttack, shotsAllowed, untargeted, type Match } from '../game/engine';
 import { ITEMS } from '../game/items';
 import { cryptoRng, randomFleet } from '../game/random';
 import { DEFAULT_CONFIG, fleetLegal, geoOf, normConfig } from '../game/rules';
@@ -24,6 +24,7 @@ export interface NetDeps {
 
 type Battle = Extract<AppState, { s: 'battle' }>;
 const UNVERIFIED = 'Opponent left before revealing their fleet — result not verified.';
+const BYE = encode({ t: 'bye' });
 const NO_REVEAL = "Opponent didn't reveal their fleet — result not verified.";
 const doc = typeof document !== 'undefined' ? document : null;
 
@@ -54,19 +55,33 @@ export class Controller {
   /** Direct host: apply a pasted reply. */
   accept: ((a: string) => void) | null = null;
   private ls = new Set<() => void>();
-  private t: Transport | null = null;
+  /** Everyone in the game by seat (the host is seat 0), and my seat. A guest knows only the host's id. */
+  players: Peer[] = [];
+  seat = 0;
+  /** Seats that left after the game started. They stay empty until everyone goes home. */
+  gone: number[] = [];
+  /** A guest's one link, to the host; the host's links to its guests, by seat (none at 0). */
+  private links: (Transport | null)[] = [];
+  /** A direct link (two players): the game starts as soon as it opens. A code game waits for the host's Start. */
+  private auto = true;
+  /** Host: stop taking players (net/room). */
+  private lock?: () => void;
+  /** Counts teardowns, so a link's timers can tell they are stale. */
+  private gen = 0;
   private timers: Record<string, number> = {};
   private gameNo = 0;
-  private hostStartedLast = false;
+  /** The seat that started the last game. */
+  private first = 0;
   private salt: Uint8Array = new Uint8Array(16);
   private nonce: Uint8Array = new Uint8Array(16);
-  private theirBoard: Uint8Array | null = null;
-  private theirCoin: Uint8Array | null = null;
-  private theirNonce: Uint8Array | null = null;
+  /** By seat: board and coin commits, revealed coin nonces. */
+  private commits: Uint8Array[] = [];
+  private coins: Uint8Array[] = [];
+  private nonces: Uint8Array[] = [];
+  /** By seat: READY received (placement), wants a rematch (end). */
+  private ok: boolean[] = [];
   private sentCoin = false;
   private revealed = false;
-  private gotHello = false;
-  private gotFrame = false;
   lastCode = 0;
   private readying = false;
   /** My answer to their latest attack (simultaneous: shown when the round settles). */
@@ -81,8 +96,6 @@ export class Controller {
   // Declared only, so no field initialisers ship.
   /** This device's stats (see stats.ts). */
   declare me: Stats;
-  /** The opponent on this connection, from their HELLO. */
-  declare peer?: Peer;
   /** Games on this connection, by winner (set in attach). */
   declare series: Record<Outcome, number>;
   /** This game's entry in the stats log, once counted. */
@@ -93,10 +106,22 @@ export class Controller {
     this.me = load();
   }
 
-  /** "You 3 – 2 Sam" once a game on this connection has finished (draws count in neither), else ''. */
+  get n(): number {
+    return this.players.length;
+  }
+  /** Two players: the opponent, from their HELLO. */
+  get peer(): Peer | undefined {
+    return this.n > 2 ? undefined : this.players[1 - this.seat];
+  }
+  /** A player's name: "You", the name they gave, or "Friend" ("Player 3" with 3 or 4 players). */
+  who(i: number): string {
+    return i === this.seat ? 'You' : this.players[i]?.name || (this.n > 2 ? 'Player ' + (i + 1) : 'Friend');
+  }
+
+  /** Two players: "You 3 – 2 Sam" once a game on this connection has finished (draws count in neither), else ''. */
   get score(): string {
     const { me, them, draw } = this.series;
-    return me + them + draw ? `You ${me} – ${them} ${this.peer?.name || 'Friend'}` : '';
+    return this.n < 3 && me + them + draw ? `You ${me} – ${them} ${this.who(1 - this.seat)}` : '';
   }
 
   /**
@@ -110,7 +135,7 @@ export class Controller {
       this.series[g[1]]--;
       g[1] = o;
     } else {
-      const st = this.match!.stats.me;
+      const st = this.match!.stats[this.seat]!;
       (this.me = load(this.me)).log.push((this.logged = [Date.now(), o, this.peer?.id, this.peer?.name, st.hits, st.shots, forfeit] as Game));
     }
     this.series[o]++;
@@ -141,8 +166,10 @@ export class Controller {
     clearTimeout(this.timers[name]);
     if (f) this.timers[name] = setTimeout(f, ms) as unknown as number;
   }
+  /** To the host, or as the host to every guest. */
   private send(m: Msg): void {
-    this.t?.send(encode(m));
+    const u8 = encode(m);
+    this.links.forEach((l) => l?.send(u8));
   }
   get match(): Match | null {
     const s = this.state;
@@ -155,8 +182,9 @@ export class Controller {
   teardown(role = this.role): void {
     Object.values(this.timers).forEach(clearTimeout);
     this.timers = {};
-    this.t?.close();
-    this.t = null;
+    this.gen++;
+    this.links = [];
+    this.lock = undefined;
     this.closers.forEach((f) => f());
     this.closers = [];
     this.accept = null;
@@ -167,19 +195,22 @@ export class Controller {
 
   private room(role: 'host' | 'guest', code: number): void {
     const ev: RoomEvents = {
-      transport: (t) => this.attach(t, role),
+      transport: (t) => this.join(t),
       full: () => this.notice('room-full'),
       failed: () => this.notice('failed'),
       relaysDown: (relaysDown) => this.patch('lobby-host', { relaysDown }),
       slow: () => this.patch('lobby-guest', { slow: true }),
       code: (c) => this.patch('lobby-host', { code: (this.lastCode = c) }),
     };
-    this.closers.push(this.net.openRoom!(role, code, ev).leave);
+    const r = this.net.openRoom!(role, code, ev);
+    this.closers.push(r.leave);
+    this.lock = r.lock;
   }
 
   /** Drop the current connection and start over as `role`. */
   private go(role: 'host' | 'guest', s: AppState, code = 0): void {
     this.teardown(role);
+    this.begin(role, false);
     this.lastCode = code;
     this.set(s);
   }
@@ -225,34 +256,75 @@ export class Controller {
     (await this.net.direct?.())?.forward(this, blob);
   }
 
-  private hello(): void {
+  private hello(t: Transport): void {
     // id and name from my stats (encode() reads only those).
-    this.send({ ...this.me, t: 'hello', ver: PROTO_VERSION, role: this.role === 'host' ? 0 : 1 });
+    t.send(encode({ ...this.me, t: 'hello', ver: PROTO_VERSION, role: this.role === 'host' ? 0 : 1 }));
   }
 
-  /** Channel to the opponent is open. */
-  attach(t: Transport, role: 'host' | 'guest'): void {
-    this.t = t;
+  /** A new connection: nobody but me yet. */
+  private begin(role: 'host' | 'guest', auto: boolean): void {
     this.role = role;
-    this.gameNo = 0;
+    this.auto = auto;
+    this.players = [this.me];
+    this.seat = this.gameNo = 0;
+    this.gone = [];
     this.series = { me: 0, them: 0, draw: 0 };
-    this.gotHello = this.gotFrame = false;
-    t.onmessage = (u8) => this.onFrame(u8);
-    t.onclose = () => this.peerGone();
+    this.links = role === 'host' ? [null] : [];
+  }
+
+  /** A direct link to the opponent is open: two players, and the game starts at once. */
+  attach(t: Transport, role: 'host' | 'guest'): void {
+    this.begin(role, true);
+    this.join(t);
+  }
+
+  /** A channel is open: to the host, or as the host to one more guest (who takes a seat once their HELLO is in). */
+  private join(t: Transport): void {
+    const host = this.role === 'host';
+    const gen = this.gen;
+    let heard = false;
+    if (!host) this.links = [t];
+    this.closers.push(() => t.close());
+    t.onmessage = (u8) => {
+      heard = true;
+      this.onFrame(u8, t);
+    };
+    t.onclose = () => this.closed(t);
     t.onstate = (up) => {
       this.lost = !up;
       this.emit();
     };
     // Each side creates channel 512 on its own schedule, and a message sent
     // before the other side has created it is dropped. Repeat HELLO until
-    // anything arrives; give up if the game never starts.
+    // anything arrives; give up if the two never get to know each other.
     const hello = () => {
-      if (this.gotFrame || this.t !== t) return;
-      this.hello();
-      this.timer('hello', 250, hello);
+      if (heard || gen !== this.gen) return;
+      this.hello(t);
+      setTimeout(hello, 250);
     };
     hello();
-    this.timer('watchdog', 6000, () => this.gameNo || this.notice('failed'));
+    setTimeout(() => {
+      if (gen !== this.gen || (host ? this.links.includes(t) : this.n > 1)) return;
+      // A host with a lobby keeps it and only lets this guest go.
+      if (host && !this.auto) t.close();
+      else this.notice('failed');
+    }, 6000);
+  }
+
+  /** Host: tell every guest their seat and who is in. */
+  private roster(): void {
+    const names = this.players.map((p) => p.name);
+    this.links.forEach((l, you) => l?.send(encode({ t: 'players', you, names })));
+    // Rules for two players only switch off with a third player, and back on without.
+    this.setConfig({});
+  }
+
+  /** Host: start the game with whoever has joined. */
+  start(): void {
+    if (this.role !== 'host' || this.gameNo || this.n < 2) return;
+    this.lock?.();
+    this.send({ t: 'config', config: this.hostConfig() });
+    this.toPlacement();
   }
 
   notice(kind: NoticeKind, detail?: string): void {
@@ -277,9 +349,9 @@ export class Controller {
     this.set({ s: 'home', code: code ? String(code) : undefined });
   }
 
-  /** Stop waiting for a stalled opponent: forfeit win, unverified. */
+  /** Stop waiting for a stalled opponent: forfeit win, unverified. With 3 or 4 players the game goes on without me. */
   leaveStalled(): void {
-    if (this.state.s !== 'battle') return this.leave();
+    if (this.state.s !== 'battle' || this.n > 2) return this.leave();
     this.send({ t: 'bye' });
     this.notice('left', 'stalled');
   }
@@ -302,23 +374,85 @@ export class Controller {
     this.timer('ping', 6000, () => this.heard < now && (this.send({ t: 'bye' }), this.notice('away')));
   }
 
-  /** `bye`: they left on purpose. */
+  /** The link to the host (or, with two players, to the opponent) is gone. `bye`: they left on purpose. */
   private peerGone(bye = false): void {
-    this.t = null;
     const s = this.state;
     // The link died while this page was in the background or had just come back from it:
     // most likely we were the ones who dropped out, so don't claim a forfeit win.
     const away = !bye && (this.hiddenAt > this.shownAt || Date.now() - this.shownAt < 30000);
-    if (s.s !== 'end') return this.notice(away ? 'away' : 'left', s.s === 'battle' ? 'battle' : undefined);
+    // 3 or 4 players: the game ran through the host and ends for everyone, with no winner.
+    const many = this.n - this.gone.length > 2;
+    if (s.s !== 'end') return this.notice(away ? 'away' : many ? 'host-left' : 'left', s.s === 'battle' && !many ? 'battle' : undefined);
     this.teardown();
     this.set({ ...s, peerLeft: true, ...(s.verdict === 'pending' && { verdict: 'unverified', reason: UNVERIFIED }) });
+  }
+
+  /** A link closed without a BYE. */
+  private closed(t: Transport): void {
+    const seat = this.links.indexOf(t);
+    if (seat < 0) return;
+    if (seat) this.left(seat);
+    else this.peerGone();
+  }
+
+  /** Is `has[seat]` set for every other player still in the game? Default: they sent READY (placement) or asked for a rematch (end). */
+  private others(has: unknown[] = this.ok): boolean {
+    return this.players.every((_, i) => i === this.seat || this.gone.includes(i) || has[i]);
+  }
+
+  /** Host: pass a frame from seat `from` on to the other guests, tagged with that seat. */
+  private relay(from: number, u8: Uint8Array): void {
+    this.links.forEach((l, i) => i !== from && l?.send(Uint8Array.of(240 + from, ...u8)));
+  }
+
+  /**
+   * The player in seat `i` (never the host) left, lost the link or was removed (`why`).
+   * Two players: that ends the game. More: the game goes on without them.
+   */
+  private left(i: number, bye = false, why = 'left'): void {
+    const s = this.state;
+    const l = this.links[i];
+    if (this.role === 'host') {
+      // The other guests hear it from the host, like a BYE of that guest.
+      this.relay(i, BYE);
+      l?.close();
+      this.links[i] = null;
+      // In the lobby the seats close up.
+      if (!this.gameNo) {
+        this.links.splice(i, 1);
+        this.players.splice(i, 1);
+        return this.roster();
+      }
+    }
+    if (!this.gameNo || this.gone.includes(i)) return;
+    this.gone.push(i);
+    if (this.n - this.gone.length < 2) return this.peerGone(bye);
+    if (s.s === 'placement') {
+      s.ready.them = this.others();
+      this.emit();
+      this.maybeStart();
+    } else if (s.s === 'battle') {
+      drop(s.match, i);
+      this.result(s, `${this.who(i)} ${why}`);
+    } else if (s.s === 'end') {
+      s.rematch.them = this.others();
+      this.proven(s);
+      if (s.rematch.me && s.rematch.them) this.toPlacement();
+    }
+  }
+
+  /** Host, 3 or 4 players: remove the player everyone is waiting for. */
+  kick(): void {
+    const m = this.match;
+    const i = m?.open?.at ?? m?.turn;
+    if (i && this.state.s === 'battle' && this.role === 'host') this.left(i, false, 'was removed');
   }
 
   // ---------- settings / placement ----------
 
   setConfig(c: Partial<Config>): void {
     // The seed is drawn fresh in hostConfig() whenever the rules go out.
-    this.config = normConfig((this.picked = { ...this.picked, ...c }));
+    this.config = normConfig((this.picked = { ...this.picked, ...c }), this.n > 2);
     this.emit();
   }
 
@@ -343,7 +477,10 @@ export class Controller {
     this.fleet = randomFleet(this.geo, this.rng);
     this.queue = [];
     this.qItem = null;
-    this.theirBoard = this.theirCoin = this.theirNonce = null;
+    this.commits = [];
+    this.coins = [];
+    this.nonces = [];
+    this.ok = [];
     this.sentCoin = this.revealed = false;
     this.logged = null;
     this.sel = [];
@@ -372,25 +509,27 @@ export class Controller {
 
   private maybeStart(): void {
     const s = this.state;
+    const n = this.n;
+    const me = this.seat;
     if (s.s !== 'placement' || !s.ready.me || !s.ready.them) return;
-    const host = this.role === 'host';
-    // Game 1: commit-reveal coin toss. Rematches: the other player starts.
-    let hostFirst = !this.hostStartedLast;
+    // Game 1: commit-reveal coin toss. Rematches: the next seat starts.
+    let first = (this.first + 1) % n;
     if (this.gameNo === 1) {
-      if (!this.sentCoin) this.send({ t: 'coin', nonce: this.nonce });
+      if (!this.sentCoin) this.send({ t: 'coin', nonce: (this.nonces[me] = this.nonce) });
       this.sentCoin = true;
       // A peer that sends READY but never reveals its coin would stall us here.
-      if (!this.theirNonce) return this.timer('coin', 10000, () => this.state.s === 'placement' && this.notice('invalid-move'));
+      if (this.players.some((_, i) => !this.gone.includes(i) && !this.nonces[i])) return this.timer('coin', 10000, () => this.state.s === 'placement' && this.notice('invalid-move'));
       this.timer('coin');
-      hostFirst = host ? hostStarts(this.nonce, this.theirNonce) : hostStarts(this.theirNonce, this.nonce);
+      // XOR of every nonce's first byte, mod the seats. Two players: even, the host starts.
+      first = this.nonces.reduce((x, b) => x ^ b[0]!, 0) % n;
     }
-    this.hostStartedLast = hostFirst;
-    const iStart = hostFirst === host;
+    const match = createMatch(this.config, this.fleet, first, n, me, this.gone);
+    first = this.first = match.first;
     // Simultaneous: nobody goes first, both pick at once.
     const sim = this.config.turns > 1;
-    const banner = sim ? 'Fire together' : iStart ? 'You go first' : 'They go first';
+    const banner = sim ? 'Fire together' : first === me ? 'You go first' : n > 2 ? this.who(first) + ' goes first' : 'They go first';
     this.fx = { target: [], own: [] };
-    this.set({ s: 'battle', match: createMatch(this.config, this.fleet, iStart), banner });
+    this.set({ s: 'battle', match, banner });
     this.onAnnounce((this.gameNo === 1 && !sim ? 'Coin toss: ' + banner.toLowerCase() : banner) + '.');
     this.timer('banner', 1200, () => this.patch('battle', { banner: undefined }));
     this.turnStarted();
@@ -404,7 +543,7 @@ export class Controller {
     if (!m || m.phase !== 'myTurn' || m.target.shot.has(cell)) return;
     const i = this.sel.indexOf(cell);
     if (i >= 0) this.sel.splice(i, 1);
-    else if (this.sel.length < shotsAllowed(m, 'me')) this.sel.push(cell);
+    else if (this.sel.length < shotsAllowed(m)) this.sel.push(cell);
     this.emit();
   }
   clearSel(): void {
@@ -412,19 +551,28 @@ export class Controller {
     this.emit();
   }
 
+  /** 3 or 4 players: look at (and attack) the board of seat `i`. During a battle, only one still playing. */
+  aimAt(i: number): void {
+    const s = this.state;
+    const m = this.match;
+    if (!m || m.pending || i === m.me || (s.s === 'battle' && m.out[i])) return;
+    m.aim = i;
+    this.clearSel();
+  }
+
   /** How many shots prefire may queue: Salvo, the shots I'll have; else 5, fired one per shot I get. */
   prefireMax(m: Match): number {
-    return m.config.turns ? shotsAllowed(m, 'me') : 5;
+    return m.config.turns ? shotsAllowed(m) : 5;
   }
 
   /**
    * Prefire, during their turn: toggle a queued shot (normal shots only). When
    * the queue is full a new pick is ignored.
-   * Purely local: nothing is sent until my turn starts.
+   * Purely local: nothing is sent until my turn starts. Two players only.
    */
   prefire(cell: number): void {
     const m = this.match;
-    if (!m || m.phase !== 'theirTurn' || !(cell >= 0 && cell < m.geo.n ** 2) || m.target.shot.has(cell)) return;
+    if (!m || m.n > 2 || m.phase !== 'theirTurn' || !(cell >= 0 && cell < m.geo.n ** 2) || m.target.shot.has(cell)) return;
     const q = this.queue;
     const i = q.indexOf(cell);
     const max = this.prefireMax(m);
@@ -435,21 +583,21 @@ export class Controller {
 
   /** Prefire an aimed item during their turn (null: drop it). Purely local too. */
   prefireItem(a: Attack | null): void {
-    if (this.match?.phase === 'theirTurn') this.qItem = a;
+    if (this.match?.phase === 'theirTurn' && this.n < 3) this.qItem = a;
     this.emit();
   }
 
   /** My turn started with a queue: after 300 ms (the UI says "Firing E4"), fire it. A queued item goes first, or is skipped if I can't use it now. */
   private firePrefire(m: Match): void {
     const it = this.qItem;
-    if (it?.k === 'item' && legalAttack(m, it, 'me')) {
+    if (it?.k === 'item' && legalAttack(m, it)) {
       this.lastResult = `Skipped ${ITEMS[it.item]!.name}`;
       this.qItem = null;
       this.onAnnounce(this.lastResult);
       this.emit();
     }
     const salvo = !!m.config.turns;
-    const n = shotsAllowed(m, 'me');
+    const n = shotsAllowed(m);
     // Drop cells fired at meanwhile and shots I no longer have.
     this.queue = this.queue.filter((c) => !m.target.shot.has(c)).slice(0, salvo ? n : 5);
     if (salvo && this.queue.length < n) {
@@ -487,7 +635,9 @@ export class Controller {
     this.sel = [];
     this.timer('turn');
     this.deadline = 0;
-    this.send(a.k === 'fire' ? { t: 'fire', cells: a.cells } : { t: 'use', item: a.item, a: a.a, b: a.b });
+    // 3 or 4 players: say whose board.
+    const at = this.n > 2 ? s.match.aim : undefined;
+    this.send(a.k === 'fire' ? { t: 'fire', cells: a.cells, at } : { t: 'use', item: a.item, a: a.a, b: a.b, at });
     // Simultaneous: they may still be picking, so allow their turn timer (none: they may think as long as they like).
     const secs = this.config.timer * 1000;
     if (s.match.config.turns < 2 || secs) this.timer('stall', s.match.config.turns < 2 ? 30000 : secs + 15000, () => this.stalled('awaitingAnswer'));
@@ -497,7 +647,7 @@ export class Controller {
 
   fireSalvo(): boolean {
     const m = this.match;
-    return !!m && this.sel.length === shotsAllowed(m, 'me') && this.attack({ k: 'fire', cells: this.sel.slice() });
+    return !!m && this.sel.length === shotsAllowed(m) && this.attack({ k: 'fire', cells: this.sel.slice() });
   }
 
   private stalled(phase: Match['phase']): void {
@@ -514,7 +664,8 @@ export class Controller {
     if (doc) doc.title = mine ? 'Your turn · Battleship' : 'Battleship';
     if (mine) this.onSfx('turn');
     if (mine) this.firePrefire(m);
-    if (!secs) return;
+    // 3 or 4 players without a turn timer: after 90 s of someone's turn the host may remove them.
+    if (!secs) return mine || m.n < 3 ? undefined : this.timer('stall', 90000, () => this.stalled('theirTurn'));
     this.deadline = Date.now() + secs;
     if (mine) this.timer('turn', secs, () => this.autoAct());
     else this.timer('stall', secs + 15000, () => this.stalled('theirTurn'));
@@ -526,90 +677,124 @@ export class Controller {
     if (!m || m.phase !== 'myTurn') return;
     const cells = m.config.turns ? this.sel.slice() : [];
     const free = untargeted(m).filter((c) => !cells.includes(c));
-    while (cells.length < shotsAllowed(m, 'me') && free.length) cells.push(free.splice(this.rng(free.length), 1)[0]!);
+    while (cells.length < shotsAllowed(m) && free.length) cells.push(free.splice(this.rng(free.length), 1)[0]!);
     this.timedOut = this.attack({ k: 'fire', cells });
   }
 
-  private describe(a: Answer, mine: boolean): string {
-    const who = mine ? 'You' : 'They';
-    const g = this.match!.geo;
-    const cellName = (c: number) => name(c, g.n);
-    if (a.k === 'sonar') return mine ? `Sonar: ${a.count} ship cell${a.count === 1 ? '' : 's'}` : 'They used sonar';
+  /** What `by`'s attack on `at`'s board did, e.g. "You fired at C7: hit" or (3 or 4 players) "Sam sank Kim's Cruiser". */
+  private describe(a: Answer, by: number, at: number): string {
+    const m = this.match!;
+    const g = m.geo;
+    const mine = by === m.me;
+    const many = m.n > 2;
+    const who = mine ? 'You' : many ? this.who(by) : 'They';
+    const whose = at === m.me ? 'your' : many ? this.who(at) + "'s" : 'their';
+    const on = many ? whose + ' ' : '';
+    if (a.k === 'sonar') return mine ? `Sonar: ${a.count} ship cell${a.count === 1 ? '' : 's'}` : who + ' used sonar';
     const e = a.entries;
     const sunk = e.filter((x) => x.code > 1).map((x) => g.names[x.code - 2]);
-    if (sunk.length) return `${who} sank ${mine ? 'their' : 'your'} ${sunk.join(' and ')}`;
-    if (!e.length) return `${mine ? 'Your' : 'Their'} torpedo ran clean`;
-    const hits = e.filter((x) => x.code).map((x) => cellName(x.cell));
-    if (e.length === 1) return `${who} fired at ${cellName(e[0]!.cell)}: ${hits.length ? 'hit' : 'miss'}`;
-    return hits.length ? `${who} hit ${hits.join(', ')}` : `${who} missed all ${e.length}`;
+    // The last ship of 3 or 4 players' fleets: they are out, the game goes on.
+    if (sunk.length) return `${who} sank ${whose} ${sunk.join(' and ')}` + (m.out[at] && !m.winner ? (at === m.me ? ' · You are out' : ` · ${this.who(at)} is out`) : '');
+    if (!e.length) return `${mine ? 'Your' : many ? who + "'s" : 'Their'} torpedo ran clean`;
+    const hits = e.filter((x) => x.code).map((x) => name(x.cell, g.n));
+    if (e.length === 1) return `${who} fired at ${on}${name(e[0]!.cell, g.n)}: ${hits.length ? 'hit' : 'miss'}`;
+    return hits.length ? `${who} hit ${on}${hits.join(', ')}` : `${who} missed all ${e.length}`;
   }
 
-  private onFrame(u8: Uint8Array): void {
+  private onFrame(u8: Uint8Array, t: Transport): void {
+    const host = this.role === 'host';
+    // The sender's seat. A guest's frames reach the other guests through the host, tagged 240 + seat.
+    let from = host ? this.links.indexOf(t) : 0;
+    if (!host && u8[0]! > 239) {
+      from = u8[0]! - 240;
+      u8 = u8.subarray(1);
+    }
     const m = decode(u8);
     const s = this.state;
-    if (!m) return s.s === 'battle' ? this.cheat('they sent an invalid message') : undefined;
-    this.gotFrame = true;
+    if (!m) return s.s === 'battle' && from >= 0 ? this.cheat('they sent an invalid message', from) : undefined;
     this.heard = Date.now();
+    if (m.t === 'ping') return t.send(encode({ t: 'pong' }));
+    if (m.t === 'hello') {
+      if (m.ver !== PROTO_VERSION) return host && !this.auto ? t.close() : this.notice('version');
+      // The guest answers every HELLO, so the host hears one even if the guest's own were dropped.
+      if (!host) {
+        if (this.n < 2) this.players = [m];
+        return this.hello(t);
+      }
+      // A new guest takes the next seat, unless the game has started or is full.
+      if (from >= 0) return;
+      if (this.gameNo || this.n > 3) return t.send(BYE), t.close();
+      this.links.push(t);
+      this.players.push(m);
+      // Once more, in case the guest only heard HELLOs sent before its channel was up.
+      this.hello(t);
+      this.roster();
+      return this.auto ? this.start() : undefined;
+    }
+    if (from < 0 || from >= this.n || m.t === 'pong') return;
+    // The host passes a guest's frame on to the other guests, then acts on it itself.
+    if (host) this.relay(from, u8);
     switch (m.t) {
-      case 'ping':
-        return this.send({ t: 'pong' });
-      case 'hello':
-        if (m.ver !== PROTO_VERSION) return this.notice('version');
-        this.peer = m;
-        // The guest answers every HELLO, so the host hears one even if the guest's own were dropped.
-        if (this.role === 'guest') return this.hello();
-        if (this.gotHello) return;
-        this.gotHello = true;
-        this.send({ t: 'config', config: this.hostConfig() });
-        return this.toPlacement();
+      case 'players':
+        if (host || from || this.gameNo) return;
+        // Only the host's id is known: it came with their HELLO.
+        this.players = m.names.map((name, i) => ({ id: i ? '' : this.players[0]!.id, name }));
+        this.seat = m.you;
+        return this.emit();
       case 'config':
-        if (this.role === 'guest' && !this.gameNo) {
+        if (!host && !from && !this.gameNo) {
           this.config = this.picked = m.config;
           this.toPlacement();
         }
         return;
       case 'ready':
-        if (s.s !== 'placement' || s.ready.them) return;
-        this.theirBoard = m.board;
-        this.theirCoin = m.coin;
-        s.ready.them = true;
+        if (s.s !== 'placement' || this.ok[from]) return;
+        this.commits[from] = m.board;
+        this.coins[from] = m.coin;
+        this.ok[from] = true;
+        s.ready.them = this.others();
         this.emit();
         return this.maybeStart();
       case 'coin':
-        if (s.s !== 'placement' || !this.theirCoin || this.theirNonce) return;
+        if (s.s !== 'placement' || !this.coins[from] || this.nonces[from]) return;
         void commitCoin(m.nonce).then((c) => {
-          if (!this.theirCoin || !bytesEqual(c, this.theirCoin)) return this.notice('invalid-move');
-          this.theirNonce = m.nonce;
+          const k = this.coins[from];
+          if (!k || !bytesEqual(c, k)) return this.notice('invalid-move');
+          this.nonces[from] = m.nonce;
           this.maybeStart();
         });
         return;
       case 'fire':
-        return this.onAttack({ k: 'fire', cells: m.cells });
+        return this.onAttack({ k: 'fire', cells: m.cells }, from, m.at);
       case 'use':
-        return this.onAttack({ k: 'item', item: m.item, a: m.a, b: m.b });
+        return this.onAttack({ k: 'item', item: m.item, a: m.a, b: m.b }, from, m.at);
       case 'answer':
-        return this.onAnswer({ k: 'cells', entries: m.entries });
+        return this.onAnswer({ k: 'cells', entries: m.entries }, from);
       case 'sonar':
-        return this.onAnswer({ k: 'sonar', count: m.count });
+        return this.onAnswer({ k: 'sonar', count: m.count }, from);
       case 'reveal':
-        return void this.onReveal(m.salt, m.fleet);
+        return void this.onReveal(m.salt, m.fleet, from);
       case 'verdict':
         return this.patch('end', { theirVerdict: m.ok });
       case 'rematch':
         if (s.s !== 'end') return;
-        if (m.config && this.role === 'guest') this.config = this.picked = m.config;
-        s.rematch.them = true;
-        return s.rematch.me ? this.toPlacement() : this.emit();
+        if (m.config && !host && !from) this.config = this.picked = m.config;
+        this.ok[from] = true;
+        s.rematch.them = this.others();
+        return s.rematch.me && s.rematch.them ? this.toPlacement() : this.emit();
       case 'bye':
-        this.t?.close();
-        return this.peerGone(true);
+        if (from) return this.left(from, true);
+        t.close();
+        // Turned away before taking a seat: the game is full or has started.
+        return this.n < 2 ? this.notice('room-full') : this.peerGone(true);
     }
   }
 
-  private result(s: Battle, text: string, a: Answer): void {
+  /** Show what just happened and move on: the next turn, or the end of the game. */
+  private result(s: Battle, text: string, a?: Answer): void {
     const p = s.match.phase;
     this.lastResult = text;
-    this.onSfx(a.k === 'sonar' ? 'miss' : a.entries.some((e) => e.code > 1) ? 'sunk' : a.entries.some((e) => e.code) ? 'hit' : 'miss');
+    if (a) this.onSfx(a.k === 'sonar' ? 'miss' : a.entries.some((e) => e.code > 1) ? 'sunk' : a.entries.some((e) => e.code) ? 'hit' : 'miss');
     if (p === 'over') return this.gameOver(text);
     this.set({ ...s, stalled: false, banner: undefined });
     this.onAnnounce(text + (p === 'myTurn' ? '. Your turn.' : '.'));
@@ -622,43 +807,53 @@ export class Controller {
    */
   private settled(s: Battle): void {
     const m = s.match;
-    if (m.round.me || m.round.them || m.pending) return this.emit();
-    const mine = m.transcript.at(-1)!.answer;
+    const me = m.me;
+    if (m.round.length || m.open) return this.emit();
+    const mine = m.log[1 - me]!.at(-1)!.answer;
     this.fx = { target: m.target.last.slice(), own: m.own.last.slice() };
-    this.result(s, `${this.timedOut ? "Time's up. " : ''}${this.describe(mine, true)} · ${this.describe(this.answered!, false)}`, mine);
+    this.result(s, `${this.timedOut ? "Time's up. " : ''}${this.describe(mine, me, 1 - me)} · ${this.describe(this.answered!, 1 - me, me)}`, mine);
     this.timedOut = false;
   }
 
-  private onAttack(a: Attack): void {
-    const s = this.state;
-    if (s.s !== 'battle') return;
-    const r = remoteAttack(s.match, a);
-    if ('cheat' in r) return this.cheat(r.cheat);
-    const w = (this.answered = r.answer);
-    this.send(w.k === 'sonar' ? { t: 'sonar', count: w.count } : { t: 'answer', entries: w.entries });
-    if (s.match.config.turns > 1) return this.settled(s);
-    this.fx = { target: [], own: s.match.own.last.slice() };
-    this.result(s, this.describe(w, false), w);
-  }
-
-  private onAnswer(a: Answer): void {
+  /** `by` attacks seat `at`. Two players: me. */
+  private onAttack(a: Attack, by: number, at = this.n > 2 ? -1 : this.seat): void {
     const s = this.state;
     if (s.s !== 'battle') return;
     const m = s.match;
-    if (m.phase !== 'awaitingAnswer') return this.cheat('they answered out of turn');
-    const inv = m.inv.me;
-    const held = inv.length;
-    const pk = m.target.pick;
-    const picks = [...pk];
-    const r = applyAnswer(m, a);
-    if ('cheat' in r) return this.cheat(r.cheat);
+    const r = remoteAttack(m, a, by, at);
+    if ('cheat' in r) return this.cheat(r.cheat, by);
+    // Between two others: wait for the answer.
+    if (!('answer' in r)) return this.emit();
+    const w = (this.answered = r.answer);
+    this.send(w.k === 'sonar' ? { t: 'sonar', count: w.count } : { t: 'answer', entries: w.entries });
     if (m.config.turns > 1) return this.settled(s);
-    this.fx = { target: m.target.last.slice(), own: [] };
+    this.fx = { target: [], own: m.own.last.slice() };
+    this.result(s, this.describe(w, by, at), w);
+  }
+
+  private onAnswer(a: Answer, from: number): void {
+    const s = this.state;
+    if (s.s !== 'battle') return;
+    const m = s.match;
+    const o = m.open;
+    // Simultaneous: an open attack of mine, or a round still waiting for their half.
+    if (o ? o.at !== from : m.phase !== 'awaitingAnswer') return this.cheat('they answered out of turn', from);
+    const inv = m.inv[m.me]!;
+    const held = inv.length;
+    const b = m.boards[from]!;
+    const pk = b.pick;
+    const picks = [...pk];
+    const shown = b === m.target;
+    const mine = !o || o.by === m.me;
+    const r = applyAnswer(m, a);
+    if ('cheat' in r) return this.cheat(r.cheat, from);
+    if (m.config.turns > 1) return this.settled(s);
+    this.fx = { target: shown ? b.last.slice() : [], own: [] };
     const got = inv.length - held;
     // Pickups: squares shot with the hold full are lost; say so.
     const lost = picks.filter(([c]) => !pk.has(c))[got];
-    const text = (this.timedOut ? "Time's up. " : '') + this.describe(a, true) + (got ? ' · Got ' + ITEMS[inv.at(-1)!]!.name : '') + (lost ? ` · Hold full, ${ITEMS[lost[1]]!.name} lost` : '');
-    this.timedOut = false;
+    const text = (mine && this.timedOut ? "Time's up. " : '') + this.describe(a, o!.by, from) + (got ? ' · Got ' + ITEMS[inv.at(-1)!]!.name : '') + (lost ? ` · Hold full, ${ITEMS[lost[1]]!.name} lost` : '');
+    if (mine) this.timedOut = false;
     this.result(s, text, a);
   }
 
@@ -671,8 +866,9 @@ export class Controller {
     this.qItem = null;
     match.phase = 'over';
     if (doc) doc.title = 'Battleship';
+    this.ok = [];
     this.tally(match.winner!);
-    this.set({ s: 'end', match, verdict, reason, theirVerdict: null, rematch: { me: false, them: false }, peerLeft: false });
+    this.set({ s: 'end', match, verdict, reason, theirVerdict: null, fleets: [], rematch: { me: false, them: false }, peerLeft: false });
     if (!this.revealed) this.send({ t: 'reveal', salt: this.salt, fleet: this.fleet });
     this.revealed = true;
     this.timer('reveal', 10000, () => {
@@ -684,35 +880,51 @@ export class Controller {
   private gameOver(text: string): void {
     const m = this.match!;
     this.toEnd(m, 'pending');
-    this.onAnnounce(`${text}. ${m.winner === 'me' ? 'You won' : m.winner === 'draw' ? 'Draw' : 'You lost'}.`);
+    this.onAnnounce(`${text}. ${m.winner === 'me' ? 'You won' : m.winner === 'draw' ? 'Draw' : m.n > 2 ? this.who(m.out.indexOf(0)) + ' won' : 'You lost'}.`);
   }
 
-  private cheat(reason: string): void {
+  /** The player in seat `by` broke the rules. Two players: the game ends. More: everyone sees it, drops them and plays on. */
+  private cheat(reason: string, by: number): void {
     const s = this.state;
     if (s.s !== 'battle') return;
+    if (this.n > 2) return by ? this.left(by, false, 'was removed: ' + reason) : this.notice('invalid-move');
     const full = `Cheating detected: ${reason}.`;
     s.match.winner ??= 'me';
     this.toEnd(s.match, 'cheat', full);
     this.onAnnounce(full);
   }
 
-  private async onReveal(salt: Uint8Array, fleet: Fleet): Promise<void> {
+  /** Has every player still in the game revealed a fleet that checked out? Then the result is verified. */
+  private proven(e: Extract<AppState, { s: 'end' }>): void {
+    const all = this.others(e.fleets);
+    if (all) this.timer('reveal');
+    this.set({ ...e, ...(all && e.verdict !== 'cheat' && { verdict: 'verified' }) });
+  }
+
+  private async onReveal(salt: Uint8Array, fleet: Fleet, from: number): Promise<void> {
     let s = this.state;
+    const many = this.n > 2;
+    const commit = this.commits[from];
     if (s.s === 'battle') {
       // They ended the game early (they flagged us, or they quit by revealing): counts as their forfeit.
+      if (many) return from ? this.left(from) : this.peerGone();
       s.match.winner ??= 'me';
       this.toEnd(s.match, 'pending');
       s = this.state;
     }
-    if (s.s !== 'end' || !this.theirBoard) return;
-    this.timer('reveal');
+    if (s.s !== 'end' || !commit) return;
     // The rules this game was played under, not the ones the host may be editing now.
-    const v = await verifyOpponent(s.match.config, this.theirBoard, salt, fleet, s.match.transcript);
-    this.send({ t: 'verdict', ok: v.ok });
+    const v = await verifyOpponent(s.match.config, commit, salt, fleet, s.match.log[from]!);
+    if (!many) this.send({ t: 'verdict', ok: v.ok });
     const e = this.state;
     if (e.s !== 'end') return;
-    if (!v.ok) this.tally('me');
-    this.set({ ...e, theirFleet: fleet, ...(v.ok ? e.verdict !== 'cheat' && { verdict: 'verified' } : { verdict: 'cheat', reason: v.reason }) });
+    e.fleets[from] = fleet;
+    if (v.ok) this.proven(e);
+    else {
+      if (!many) this.tally('me');
+      this.timer('reveal');
+      this.set({ ...e, verdict: 'cheat', reason: (many ? this.who(from) + ': ' : '') + v.reason });
+    }
     this.onAnnounce(v.ok ? 'Fleet verified.' : v.reason);
   }
 

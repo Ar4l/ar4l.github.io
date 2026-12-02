@@ -21,7 +21,10 @@ const until = async (f: () => boolean, ms = 3000) => {
 const shipCellsOf = (f: Fleet, g = G10) => f.flatMap((s, i) => shipCells(g, s, i)!);
 
 /** Send a raw message from `c` to its opponent. */
-const raw = (c: Controller, m: Msg) => (c as unknown as { t: { send(u: Uint8Array): void } }).t.send(encode(m));
+/** A controller's link to its opponent (two players). */
+type Link = { send(u: Uint8Array): void; end(r: string): void; onstate?: ((up: boolean) => void) | null };
+const link = (c: Controller) => (c as unknown as { links: (Link | null)[] }).links.find(Boolean)!;
+const raw = (c: Controller, m: Msg) => link(c).send(encode(m));
 
 async function connect(config: Partial<Config>) {
   const H = new Controller();
@@ -58,7 +61,7 @@ async function playOut(H: Controller, G: Controller, settle = true) {
     const winner = me === H;
     const theirs = shipCellsOf(fleets.get(me === H ? G : H)!, m.geo).filter((c) => !m.target.shot.has(c));
     const free = untargeted(m).filter((c) => !theirs.includes(c));
-    const n = shotsAllowed(m, 'me');
+    const n = shotsAllowed(m);
     const pool = winner ? [...theirs, ...free] : [...free, ...theirs];
     expect(me.attack({ k: 'fire', cells: pool.slice(0, n) })).toBe(true);
     await until(() => me.match?.phase !== 'awaitingAnswer');
@@ -77,8 +80,8 @@ describe('controller over an in-memory transport', () => {
     const { H, G } = await connect(cfg);
     expect(G.config).toEqual(H.config);
     await placeAndStart(H, G);
-    const hostStarted = H.match!.iStarted;
-    expect(G.match!.iStarted).toBe(!hostStarted);
+    const hostStarted = H.match!.first === 0;
+    expect(G.match!.first === 1).toBe(!hostStarted);
     await playOut(H, G);
     const hs = H.state, gs = G.state;
     if (hs.s !== 'end' || gs.s !== 'end') throw 0;
@@ -91,7 +94,7 @@ describe('controller over an in-memory transport', () => {
     G.rematch();
     await until(() => H.state.s === 'placement' && G.state.s === 'placement');
     await placeAndStart(H, G);
-    expect(H.match!.iStarted).toBe(!hostStarted);
+    expect(H.match!.first === 0).toBe(!hostStarted);
   });
 
   it.each([
@@ -212,14 +215,14 @@ describe('controller over an in-memory transport', () => {
     const cross = { k: 'item', item: 2, a: 55, b: 0 } as const;
     them.prefireItem(cross); // not their phase: ignored
     expect(them.qItem).toBeNull();
-    me.match!.energy.me = them.match!.energy.them = 3; // 4 when my turn starts
+    me.match!.energy[me.seat] = them.match!.energy[me.seat] = 3; // 4 when my turn starts
     me.prefireItem(cross);
     me.prefire(0);
     them.attack({ k: 'fire', cells: [sea[0]!] });
     await until(() => me.match!.phase === 'myTurn');
     expect(me.qItem).toEqual(cross); // "Firing Cross" for 300 ms
     await until(() => them.match!.phase === 'myTurn' && me.match!.phase === 'theirTurn');
-    expect(me.match!.stats.me.items).toBe(1);
+    expect(me.match!.stats[me.seat]!.items).toBe(1);
     expect(me.match!.target.shot.has(55)).toBe(true);
     expect(me.queue).toEqual([0]);
     // Energy 0 now, 1 at my next turn: the cross is skipped, the queued shot fires.
@@ -230,7 +233,7 @@ describe('controller over an in-memory transport', () => {
     expect(me.qItem).toBeNull();
     await until(() => them.match!.phase === 'myTurn' && me.match!.phase === 'theirTurn');
     expect(me.match!.target.shot.has(0)).toBe(true);
-    expect(me.match!.stats.me.items).toBe(1);
+    expect(me.match!.stats[me.seat]!.items).toBe(1);
   });
 
   it('plays an Items game using every item', async () => {
@@ -249,15 +252,15 @@ describe('controller over an in-memory transport', () => {
     ] as const;
     let gFree = 98;
     for (const it of items) {
-      H.match!.energy.me = 6;
-      G.match!.energy.them = 6;
+      H.match!.energy[0] = 6;
+      G.match!.energy[0] = 6;
       expect(H.attack({ ...it })).toBe(true);
       await until(() => G.match!.phase === 'myTurn');
       G.attack({ k: 'fire', cells: [gFree--] });
       await until(() => H.match!.phase === 'myTurn');
     }
     expect(H.match!.target.sonar).toEqual([{ a: 11, count: 2 }]);
-    expect(H.match!.stats.me.items).toBe(4);
+    expect(H.match!.stats[0]!.items).toBe(4);
     await playOut(H, G);
     expect((H.state as { verdict: string }).verdict).toBe('verified');
   });
@@ -267,7 +270,7 @@ describe('controller over an in-memory transport', () => {
     await placeAndStart(H, G);
     lie(G, 9); // J1, part of FLEET_B's carrier
     await playOut(H, G);
-    await until(() => H.state.s === 'end' && !!H.state.theirFleet);
+    await until(() => H.state.s === 'end' && !!H.state.fleets[1]);
     const hs = H.state;
     if (hs.s !== 'end') throw 0;
     expect(hs.verdict).toBe('cheat');
@@ -310,7 +313,7 @@ describe('controller over an in-memory transport', () => {
     for (let round = 0; !both((c) => c.state.s === 'end'); round++) {
       for (const c of [H, G]) {
         const m = c.match!;
-        expect(c.attack({ k: 'fire', cells: ships.get(c)!.filter((x) => !m.target.shot.has(x)).slice(0, shotsAllowed(m, 'me')) })).toBe(true);
+        expect(c.attack({ k: 'fire', cells: ships.get(c)!.filter((x) => !m.target.shot.has(x)).slice(0, shotsAllowed(m)) })).toBe(true);
       }
       await until(() => both((c) => c.state.s === 'end' || c.match!.phase === 'myTurn'));
       if (!round) expect(H.lastResult).toMatch(/^You (hit|sank) .* · They (hit|sank) /);
@@ -326,7 +329,7 @@ describe('controller over an in-memory transport', () => {
     H.toggleSel(0);
     H.autoAct();
     expect(H.match!.phase).toBe('awaitingAnswer');
-    await until(() => !!G.match!.round.them);
+    await until(() => !!G.match!.round[0]);
     expect([G.match!.phase, G.match!.own.shot.size]).toEqual(['myTurn', 0]);
     G.autoAct();
     await until(() => H.match!.phase === 'myTurn' && G.match!.phase === 'myTurn');
@@ -341,12 +344,12 @@ describe('controller over an in-memory transport', () => {
     const m = me.match!;
     const ships = (me === H ? FLEET_B : FLEET_A).flatMap((s, i) => shipCells(G10, s, i)!);
     const c = untargeted(m).find((x) => !ships.includes(x) && !m.target.pick.has(x))!;
-    m.inv.me.push(0, 0, 0);
+    m.inv[m.me]!.push(0, 0, 0);
     m.target.pick.set(c, 1);
     expect(me.attack({ k: 'fire', cells: [c] })).toBe(true);
     await until(() => m.phase !== 'awaitingAnswer');
     expect(me.lastResult).toMatch(/ · Hold full, Torpedo lost$/);
-    expect(m.inv.me).toEqual([0, 0, 0]);
+    expect(m.inv[m.me]!).toEqual([0, 0, 0]);
   });
 
   it('salvo results name the shooter', async () => {
@@ -404,7 +407,7 @@ describe('controller over an in-memory transport', () => {
       const { H, G } = await connect({});
       await placeAndStart(H, G);
       // Hold the host's REVEAL.
-      const t = (H as unknown as { t: { send(u: Uint8Array): void } }).t;
+      const t = link(H);
       const send = t.send;
       let held: Uint8Array | null = null;
       t.send = (u) => (decode(u)?.t === 'reveal' ? void (held = u) : send(u));
@@ -423,7 +426,7 @@ describe('controller over an in-memory transport', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const { H, G } = await connect({});
-      const t = (G as unknown as { t: { send(u: Uint8Array): void } }).t;
+      const t = link(G);
       const send = t.send;
       t.send = (u) => decode(u)?.t === 'coin' || send(u);
       H.setFleet(FLEET_A);
@@ -470,8 +473,7 @@ describe('controller over an in-memory transport', () => {
   });
 
   describe('a phone that locks or switches apps', () => {
-    type Raw = { t: { send(u: Uint8Array): void; end(r: string): void; onstate?: ((up: boolean) => void) | null } };
-    const tr = (c: Controller) => (c as unknown as Raw).t;
+    const tr = link;
     const away = async (c: Controller, ms: number) => {
       c.visibility(true);
       vi.advanceTimersByTime(ms);
